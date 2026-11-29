@@ -67,11 +67,13 @@ FAKE_FULLSEND = textwrap.dedent('''\
 
     # `prepare --help`, the harness's capability probe: exits 0 exactly when
     # the subcommand exists (cobra answers --help before any PreRun hook).
+    # FAKE_FULLSEND_NO_PREPARE makes the fake an old binary: both the probe
+    # and a real `prepare` fail as an unknown command.
+    if argv and argv[0] == "prepare" and os.environ.get("FAKE_FULLSEND_NO_PREPARE"):
+        print('Error: unknown command "prepare" for "fullsend"',
+              file=sys.stderr)
+        sys.exit(1)
     if argv == ["prepare", "--help"]:
-        if os.environ.get("FAKE_FULLSEND_NO_PREPARE"):
-            print('Error: unknown command "prepare" for "fullsend"',
-                  file=sys.stderr)
-            sys.exit(1)
         print("Usage: fullsend prepare <agent>")
         sys.exit(0)
 
@@ -1858,16 +1860,25 @@ def _prepare_calls(entries):
     return [e for e in _actual_calls(entries) if e["argv"][0] == "prepare"]
 
 
-def test_prepare_runs_once_before_every_case(tmp_path, fake_bin):
+@pytest.mark.parametrize("source", ["cli-flag", "execution-config"])
+def test_prepare_runs_once_before_every_case(tmp_path, fake_bin, source):
     """Case mode prepares the fullsend environment exactly once, before any
     case, when at least two selected cases run concurrently — with the same
-    binary, dir and starting env the runs use (#348)."""
+    binary, dir and starting env the runs use (#348). The concurrency comes
+    from either ``--parallelism 2`` or ``execution.parallelism: 2`` with no
+    CLI flag."""
     project = _fullsend_case_project(tmp_path)
+    if source == "execution-config":
+        eval_yaml = project / "eval.yaml"
+        config = yaml.safe_load(eval_yaml.read_text())
+        config["execution"]["parallelism"] = 2
+        eval_yaml.write_text(yaml.dump(config))
     env, record, calls = _prepare_env(fake_bin, tmp_path,
                                       FAKE_FULLSEND_ARTIFACTS="1")
-    exec_result, output_dir, workspace = _run_execute(project, env,
-                                                      parallelism=2)
+    exec_result, output_dir, workspace = _run_execute(
+        project, env, parallelism=2 if source == "cli-flag" else None)
     assert exec_result.returncode == 0, exec_result.stderr
+    assert "parallelism=2" in exec_result.stderr
 
     entries = _actual_calls(_read_calls(calls))
     prepares = _prepare_calls(entries)
@@ -2220,6 +2231,54 @@ def test_advisory_prepare_failure_warns_and_cases_run(tmp_path, fake_bin, kind):
         assert (output_dir / "cases" / case_id / "run_result.json").is_file()
 
 
+def test_cached_image_preparation_succeeds_and_cases_run(tmp_path, fake_bin):
+    """An already-cached image is the cheap path: prepare reports success
+    (``ok`` with a cached image), no warning is printed, and both cases
+    still run after the one preparation (#348)."""
+    project = _fullsend_case_project(tmp_path)
+    env, _record, calls = _prepare_env(
+        fake_bin, tmp_path, FAKE_FULLSEND_ARTIFACTS="1",
+        FAKE_FULLSEND_PREPARE_JSON=_prepare_json(
+            ok=True, image=_IMAGE, cached=True))
+    exec_result, output_dir, _workspace = _run_execute(project, env, parallelism=2)
+    assert exec_result.returncode == 0, exec_result.stderr
+
+    entries = _actual_calls(_read_calls(calls))
+    assert [e["argv"][0] for e in entries] == ["prepare", "run", "run"]
+    assert "WARNING: fullsend prepare" not in exec_result.stdout
+    assert "no 'prepare' subcommand" not in exec_result.stdout
+    assert re.search(r"  eval \| Prepared \(\d+s\)", exec_result.stdout)
+    for case_id in ("case-001", "case-002"):
+        assert (output_dir / "cases" / case_id / "run_result.json").is_file()
+
+
+def test_old_fullsend_binary_warns_and_concurrent_cases_still_run(
+        tmp_path, fake_bin):
+    """End to end, a fullsend that predates ``prepare`` (the fake fails both
+    the capability probe and a real ``prepare`` as an unknown command) is not
+    a failed run: two concurrent cases run, the exit is 0, a WARNING is on
+    stdout, and the log shows the probe and then the runs — never a real
+    prepare."""
+    project = _fullsend_case_project(tmp_path)
+    env, _record, calls = _prepare_env(
+        fake_bin, tmp_path, FAKE_FULLSEND_ARTIFACTS="1",
+        FAKE_FULLSEND_NO_PREPARE="1")
+    exec_result, output_dir, _workspace = _run_execute(project, env, parallelism=2)
+    assert exec_result.returncode == 0, exec_result.stderr
+    assert "parallelism=2" in exec_result.stderr
+    assert "WARNING" in exec_result.stdout
+    assert "no 'prepare' subcommand" in exec_result.stdout
+
+    # Unrelated version probes (provenance) are ignored.
+    logged = [e["argv"] for e in _read_calls(calls)
+              if e["argv"] not in (["--version"], ["version"])]
+    assert logged[0] == ["prepare", "--help"]  # the probe, before any case
+    assert [argv[0] for argv in logged[1:]] == ["run", "run"]
+    assert _prepare_calls(_read_calls(calls)) == []
+    for case_id in ("case-001", "case-002"):
+        assert (output_dir / "cases" / case_id / "run_result.json").is_file()
+
+
 def _run_with_extra_args(tmp_path, fake_bin, extra_args, **env_extra):
     """Two cases, parallelism 2, ``runner.extra_args`` set; returns the
     execute result, the prepare calls and the run calls."""
@@ -2290,36 +2349,30 @@ def test_prepare_extra_args_selection(extra_args, expected):
     assert fullsend_mod._prepare_extra_args(extra_args) == expected
 
 
-def test_multi_step_run_does_not_prepare_the_top_level_runner(tmp_path,
-                                                              fake_bin):
-    """A multi-step pipeline is not prepared, even when the top-level runner
-    is fullsend: its steps may override the runner per step, so the
-    top-level runner's image is not necessarily what runs."""
+_CLI_STEP_RUNNER = {"type": "cli", "command": ["bash", "-c", "echo hi"]}
+
+
+def _run_multi_step(tmp_path, fake_bin, steps):
+    """Two-case multi-step eval under a fullsend top-level runner, run with
+    ``--parallelism 2``. Returns the execute result and the logged calls."""
     project = tmp_path / "project"
-    (project / "cases" / "case-001").mkdir(parents=True)
-    (project / "cases" / "case-001" / "input.yaml").write_text(
-        yaml.dump({"prompt": "hello"}))
+    for case_id in ("case-001", "case-002"):
+        (project / "cases" / case_id).mkdir(parents=True)
+        (project / "cases" / case_id / "input.yaml").write_text(
+            yaml.dump({"prompt": f"hello from {case_id}"}))
+    (project / ".claude" / "skills" / "rfe.speedrun").mkdir(parents=True)
+    (project / ".claude" / "skills" / "rfe.speedrun" / "SKILL.md").write_text("# s")
     (project / ".fullsend").mkdir()
     (project / ".fullsend" / "config.yaml").write_text("agents: []\n")
     (project / "eval.yaml").write_text(yaml.dump({
         "name": "fullsend-multistep",
-        "execution": {"steps": [{
-            "id": "s1", "prompt": "{{ input.prompt }}",
-            "runner": {"type": "cli", "command": ["bash", "-c", "echo hi"]}}]},
+        "execution": {"steps": steps},
         "runner": {"type": "fullsend", "agent": "rfe-creator-eval"},
         "models": {"skill": "opus"},
         "dataset": {"path": "cases", "schema": "Each case has a prompt"},
     }))
-    calls = tmp_path / "calls.jsonl"
-    runs_dir = tmp_path / "runs"
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("_AGENT_EVAL_BOOTSTRAP_DONE", "FAKE_FULLSEND_EXIT",
-                        "FAKE_FULLSEND_SLEEP")}
-    env.update({
-        "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
-        "AGENT_EVAL_RUNS_DIR": str(runs_dir),
-        "FAKE_FULLSEND_CALLS": str(calls),
-    })
+    env, _record, calls = _prepare_env(fake_bin, tmp_path,
+                                       FAKE_FULLSEND_ARTIFACTS="1")
     ws_result = _run_script("workspace.py", ["--config", "eval.yaml",
                                              "--run-id", "r1"],
                             cwd=project, env=env)
@@ -2327,19 +2380,49 @@ def test_multi_step_run_does_not_prepare_the_top_level_runner(tmp_path,
     workspace = next(Path(line.split(":", 1)[1].strip())
                      for line in ws_result.stdout.splitlines()
                      if line.startswith("WORKSPACE:"))
-    output_dir = runs_dir / "fullsend-multistep" / "r1"
+    output_dir = tmp_path / "runs" / "fullsend-multistep" / "r1"
     output_dir.mkdir(parents=True)
     exec_result = _run_script("execute.py", [
         "--workspace", str(workspace), "--model", "opus",
         "--output", str(output_dir), "--config", str(project / "eval.yaml"),
-        "--run-id", "r1",
+        "--run-id", "r1", "--parallelism", "2",
     ], cwd=project, env=env)
+    return exec_result, (_read_calls(calls) if calls.exists() else [])
+
+
+def test_multi_step_run_with_every_step_overriding_the_runner_is_not_prepared(
+        tmp_path, fake_bin):
+    """Concurrent multi-step cases whose steps *all* declare their own
+    runner never run the top-level fullsend runner, so it is not prepared
+    (#348)."""
+    exec_result, entries = _run_multi_step(tmp_path, fake_bin, [
+        {"id": "s1", "prompt": "{{ input.prompt }}",
+         "runner": _CLI_STEP_RUNNER},
+        {"id": "s2", "prompt": "{{ input.prompt }}",
+         "runner": _CLI_STEP_RUNNER}])
     assert exec_result.returncode == 0, exec_result.stderr
-    # The fake fullsend was on PATH and the top-level runner is fullsend,
-    # but no prepare (and no run) ever invoked it; only probes (the
-    # provenance version read) may appear in the calls log.
-    assert not calls.exists() or _actual_calls(_read_calls(calls)) == []
-    assert (output_dir / "cases" / "case-001" / "run_result.json").is_file()
+    # Really concurrent: the exclusion is not a side effect of sequencing.
+    assert "parallelism=2" in exec_result.stderr
+    # Only probes (the provenance version read) may appear in the log.
+    assert _actual_calls(entries) == []
+
+
+def test_multi_step_run_with_an_inheriting_step_prepares_once(tmp_path,
+                                                              fake_bin):
+    """A step without its own runner inherits the top-level fullsend runner
+    and needs its image warmed: with at least one such step, concurrent
+    multi-step cases get exactly one prepare, before any case runs (#348)."""
+    exec_result, entries = _run_multi_step(tmp_path, fake_bin, [
+        {"id": "s1", "prompt": "{{ input.prompt }}",
+         "runner": _CLI_STEP_RUNNER},
+        {"id": "s2", "skill": "rfe.speedrun",
+         "arguments": "{{ input.prompt }}"}])
+    assert exec_result.returncode == 0, exec_result.stderr
+    assert "parallelism=2" in exec_result.stderr
+    actual = _actual_calls(entries)
+    assert len(_prepare_calls(entries)) == 1
+    assert actual[0]["argv"][0] == "prepare"  # before every case
+    assert [e["argv"][0] for e in actual].count("run") == 2
 
 
 def test_prepare_timeout_stops_the_process_group(tmp_path, fake_fullsend,
@@ -2365,11 +2448,13 @@ def test_prepare_timeout_stops_the_process_group(tmp_path, fake_fullsend,
 
 
 def test_non_fullsend_runner_never_prepares(tmp_path, fake_bin):
-    """A cli-runner case-mode run never invokes fullsend prepare."""
+    """Two concurrent cases under a cli runner never invoke fullsend prepare,
+    even with a fullsend on PATH."""
     project = tmp_path / "cli-project"
-    (project / "cases" / "case-001").mkdir(parents=True)
-    (project / "cases" / "case-001" / "input.yaml").write_text(
-        yaml.dump({"prompt": "hello"}))
+    for case_id in ("case-001", "case-002"):
+        (project / "cases" / case_id).mkdir(parents=True)
+        (project / "cases" / case_id / "input.yaml").write_text(
+            yaml.dump({"prompt": "hello"}))
     (project / "eval.yaml").write_text(yaml.dump({
         "name": "cli-case-prepare",
         "execution": {"skill": "test-echo", "mode": "case",
@@ -2380,10 +2465,13 @@ def test_non_fullsend_runner_never_prepares(tmp_path, fake_bin):
     }))
     calls = tmp_path / "calls.jsonl"
     runs_dir = tmp_path / "runs"
-    env = {**os.environ,
-           "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
-           "AGENT_EVAL_RUNS_DIR": str(runs_dir),
-           "FAKE_FULLSEND_CALLS": str(calls)}
+    # A Python child must activate the venv itself, as in _prepare_env.
+    env = {k: v for k, v in os.environ.items()
+           if k != "_AGENT_EVAL_BOOTSTRAP_DONE"}
+    env.update({
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        "AGENT_EVAL_RUNS_DIR": str(runs_dir),
+        "FAKE_FULLSEND_CALLS": str(calls)})
     ws_result = _run_script("workspace.py", ["--config", "eval.yaml",
                                              "--run-id", "r1"],
                             cwd=project, env=env)
@@ -2397,8 +2485,11 @@ def test_non_fullsend_runner_never_prepares(tmp_path, fake_bin):
         "--workspace", str(workspace), "--skill", "test-echo",
         "--model", "test-model", "--output", str(output_dir),
         "--config", str(project / "eval.yaml"), "--run-id", "r1",
+        "--parallelism", "2",
     ], cwd=project, env=env)
     assert exec_result.returncode == 0, exec_result.stderr
+    # Really concurrent, so only the runner type excludes the preparation.
+    assert "parallelism=2" in exec_result.stderr
     # The fake fullsend was on PATH the whole time and was never called.
     assert not calls.exists()
 

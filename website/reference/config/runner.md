@@ -385,7 +385,8 @@ agent, directory and the environment the cases start from (`execution.env`,
 warms the image from that starting environment, once instead of once per
 concurrent case.
 
-**Per-case hook env is not part of the prepared context.** `before_each`
+**Per-case hook env is not part of the prepared context.** Preparation runs
+after `before_all` and before any `before_each`; `before_each`
 hooks run after prepare, so environment values they set or change — in
 particular ones affecting the sandbox image resolution (e.g.
 `FULLSEND_SANDBOX_IMAGE`) or the registry authentication the pull needs —
@@ -454,9 +455,12 @@ and process-group teardown as a run, bounded at 1800 s independently of
 `execution.timeout`, so a hung preparation cannot eat the job.
 
 **Scope.** Uses the `prepare` of a `fullsend` that provides it (see fullsend's
-`prepare` documentation); an older one runs unprepared. Multi-step pipelines (`execution.steps`) are **not**
-prepared: their steps may override the runner per step, so the top-level
-runner's image is not necessarily what runs.
+`prepare` documentation); an older one warns and runs unprepared. A multi-step
+pipeline (`execution.steps`) is prepared like any other concurrent run, **unless
+every step declares its own `runner`**: a step without one inherits the top-level
+runner and needs its image warmed, so only a pipeline whose steps all override
+the runner never runs the top-level fullsend and skips preparation. Batch mode
+and other runner types never prepare.
 
 The process environment carries `FULLSEND_TASK="/<skill> <args>"`,
 `AGENT_EVAL_SUBAGENT_MODEL` (only when a subagent model is set; the agent definition
@@ -475,7 +479,8 @@ is not read. All iterations' streams and subagent transcripts are mapped. fullse
 aborts before the pre-script when a `${VAR}` the agent's harness references is unset
 on the host, so that harness may only reference these variables or ones from the
 caller's environment. Requires fullsend ≥ 0.48, a running OpenShell gateway with
-podman, and the agent's own credentials on the host. Keep the fullsend harness's
+podman, and the agent's own credentials on the host; preparation is conditional on
+binary support (a fullsend without `prepare` warns and skips it). Keep the fullsend harness's
 `timeout_minutes` below `execution.timeout`. `max_budget_usd` is a hint only, because
 the fullsend harness enforces its own budget. See the
 [runners concept](../../concepts/runners.md#fullsend) for the result mapping.

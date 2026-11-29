@@ -2047,12 +2047,18 @@ def _execute_per_case(args, config, runner, runner_cls,
         # sandbox image are a possible contributor to runner disk exhaustion
         # (#348), and a single case or a sequential run has no concurrent
         # pull to race. A preparation failure fails the run before a case
-        # starts, so it is never silently bypassed. Multi-step pipelines
-        # are not prepared: their steps may override the runner per step,
-        # so the top-level runner's image is not necessarily what runs.
+        # starts, so it is never silently bypassed. A multi-step pipeline is
+        # prepared too, unless every step declares its own runner: a step
+        # without one inherits the top-level runner and needs its image
+        # warmed, so only a pipeline whose steps all override it never runs
+        # the top-level runner.
         prepare = getattr(runner, "prepare", None)
         concurrent_cases = len(case_order) > 1 and effective_parallelism > 1
-        if concurrent_cases and not config.execution.steps and callable(prepare):
+        steps = config.execution.steps
+        all_steps_override_runner = bool(steps) and all(
+            getattr(step, "runner", None) for step in steps)
+        if (concurrent_cases and not all_steps_override_runner
+                and callable(prepare)):
             try:
                 prepare(extra_env=global_hook_outputs.get("env") or None)
             except Exception as exc:

@@ -131,7 +131,10 @@ works for the phases that run before the agent. Two keys are recognized:
 
     Values under `env:` are merged into the environment of the skill/agent invocation
     (`extra_env`). A `before_all` hook sets globals; a `before_each` hook sets per-case
-    values that **override** the globals for that case.
+    values that **override** the globals for that case. With the `fullsend` runner,
+    [preparation](runners.md#fullsend) runs after `before_all` and before `before_each`,
+    so image or registry values it needs must come from shared env (`runner.env`,
+    `execution.env` or `before_all` output), not `before_each`.
 
     ```bash title="scripts/mint-token.sh"
     TOKEN=$(curl -s "$JIRA_HOST/token")
