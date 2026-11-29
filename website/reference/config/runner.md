@@ -437,11 +437,19 @@ and hint) and carries on. The harness timeout, a launch error, or a non-zero
 exit without a valid result object are fatal too. A fatal failure leads the
 error with the `error.kind`, message and hint when fullsend gave them,
 then the console note. What fullsend printed on stdout and stderr is captured and
-included in the failure error, redacted and bounded: terminal control
-sequences are stripped, and the values of the credential-named variables of
-fullsend's environment and of the Actions `::add-mask::` declarations in the
-output are masked — GitHub's `::stop-commands::` can disable `add-mask`, so
-the harness masks them itself. The preflight runs through the same capture
+included in the failure error (and the advisory `WARNING`), redacted and
+bounded. The values of the credential-named variables of fullsend's
+environment and of the Actions `::add-mask::` declarations in the output are
+masked first, in the whole captured streams as fullsend emitted them (before
+they are split into lines or lose terminal control, so a value with control
+characters or line separators stays masked), and again in their normalised
+form once the terminal control sequences are stripped. Every `::add-mask::`
+declaration is shown with its value replaced, including ones GitHub would not
+register (inside a `::stop-commands::` block) — GitHub's `::stop-commands::`
+can disable `add-mask`, so the harness masks them itself. Each line, and each
+of the JSON error's kind, message and hint, is cut at 2000 characters (so a
+long, actionable hint keeps its tail), and the console note keeps its last
+4000 characters. The preflight runs through the same capture
 and process-group teardown as a run, bounded at 1800 s independently of
 `execution.timeout`, so a hung preparation cannot eat the job.
 

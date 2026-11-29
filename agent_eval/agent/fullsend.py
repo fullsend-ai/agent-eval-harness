@@ -119,6 +119,9 @@ PROVENANCE_KEYS = (
 
 _PROBE_TIMEOUT_S = 15
 _MAX_PREPARE_OUTPUT_CHARS = 4000
+# One line of a preparation diagnostic (and each part of its JSON error):
+# longer than a live-stream line, so an actionable error keeps its tail.
+_MAX_PREPARE_LINE_CHARS = 2000
 # Bound for `fullsend prepare`, independent of execution.timeout (a case
 # may allow four hours): a hung preflight must not eat the job.
 _PREPARE_TIMEOUT_S = 1800
@@ -367,8 +370,10 @@ _PREPARE_TOLERATED_KINDS = frozenset({"sandbox-preflight", "sandbox-cleanup"})
 def _parse_prepare_json(stdout: str):
     """``(info, rest)``: the JSON object on the last non-empty line of
     ``fullsend prepare --json`` stdout and the stdout without that line;
-    ``(None, stdout)`` when that line is not a JSON object."""
-    lines = (stdout or "").splitlines()
+    ``(None, stdout)`` when that line is not a JSON object. Lines are split
+    at ``\\n`` only, so ``rest`` is an exact prefix of the raw stdout: no other
+    line separator is rewritten before the diagnostics are redacted."""
+    lines = (stdout or "").split("\n")
     for index in range(len(lines) - 1, -1, -1):
         if not lines[index].strip():
             continue
@@ -390,9 +395,13 @@ def _prepare_json_field(info: dict, *path) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def _prepare_error_summary(info: dict, secrets, *, sandbox: bool = False) -> str:
+def _prepare_error_summary(info: dict, masks, *, sandbox: bool = False) -> str:
     """The kind, message and hint of a prepare JSON ``error`` (plus the
-    sandbox a failed cleanup left behind) as printable, redacted text."""
+    sandbox a failed cleanup left behind) as printable, redacted text.
+    ``masks`` are the values of :func:`_prepare_masks`: each part is masked
+    with them as emitted, before its terminal control is dropped, and with
+    their normalised forms after; each part is bounded by
+    :data:`_MAX_PREPARE_LINE_CHARS`."""
     parts = [_prepare_json_field(info, "error", "kind"),
              _prepare_json_field(info, "error", "message"),
              _prepare_json_field(info, "error", "hint")]
@@ -400,17 +409,34 @@ def _prepare_error_summary(info: dict, secrets, *, sandbox: bool = False) -> str
         left = _prepare_json_field(info, "preflight", "sandbox")
         if left:
             parts.append(f"sandbox left behind: {left}")
+    secrets = _normalised_masks(masks)
     return "; ".join(
-        _present(_CONTROL_RE.sub("", part).strip(), secrets)
+        _present(_CONTROL_RE.sub("", redact_actions_masks(part, masks)).strip(),
+                 secrets, max_chars=_MAX_PREPARE_LINE_CHARS)
         for part in parts if part)
 
 
-def _prepare_secrets(stdout: str, stderr: str, env: dict) -> tuple:
-    """The values to mask in preparation diagnostics, longest first."""
+def _prepare_masks(stdout: str, stderr: str, env: dict) -> tuple:
+    """The values to mask in preparation diagnostics, as fullsend emitted
+    them, longest first: the Actions ``::add-mask::`` values declared in
+    either original stream and the values of the credential-named
+    environment variables."""
     return tuple(sorted(
         set(_secret_values(env))
         | set(actions_mask_values_across_streams(stdout or "", stderr or "")),
         key=lambda value: (-len(value), value)))
+
+
+def _normalised_masks(masks) -> tuple:
+    """``masks`` and their forms once the terminal control and line
+    separators :data:`_CONTROL_RE` drops are gone (a value masked as emitted
+    may be printed without them), longest first."""
+    values = set(masks)
+    for value in masks:
+        plain = _CONTROL_RE.sub("", value).strip()
+        if len(plain) >= _MIN_MASKED_VALUE_CHARS:
+            values.add(plain)
+    return tuple(sorted(values, key=lambda value: (-len(value), value)))
 
 
 # ``runner.extra_args`` flags that change what ``fullsend prepare`` resolves
@@ -448,13 +474,21 @@ def _prepare_console_note(stdout: str, stderr: str, env: dict) -> str:
     An outer workflow ``::stop-commands::`` can prevent GitHub from registering
     Fullsend's masks, so collect valid declarations locally. The collector still
     honours stop/resume blocks inside Fullsend's output: declarations inside
-    those blocks are not masks, matching GitHub. Also mask credential-named
-    environment values and bound the result.
+    those blocks are not masks, matching GitHub, but every declaration is
+    rewritten to ``::add-mask::***`` so no payload is printed. The masks and
+    the credential-named environment values are applied to the whole original
+    streams, before they are split into lines or lose their terminal control,
+    and their normalised forms again per line. Each line is bounded by
+    :data:`_MAX_PREPARE_LINE_CHARS` and the result by
+    :data:`_MAX_PREPARE_OUTPUT_CHARS`.
     """
-    secrets = _prepare_secrets(stdout, stderr, env)
+    masks = _prepare_masks(stdout, stderr, env)
+    secrets = _normalised_masks(masks)
     console = "\n".join(
-        _present(_CONTROL_RE.sub("", line).rstrip(), secrets)
-        for line in (stdout or "").splitlines() + (stderr or "").splitlines()
+        _present(_CONTROL_RE.sub("", line).rstrip(), secrets,
+                 max_chars=_MAX_PREPARE_LINE_CHARS)
+        for text in (stdout, stderr)
+        for line in redact_actions_masks(text or "", masks).splitlines()
         if line.strip())
     if not console:
         return ""
@@ -754,13 +788,13 @@ class FullsendRunner(EvalRunner):
         # carry none and fail as before.
         info, rest = (_parse_prepare_json(console_out)
                       if returncode > 0 else (None, console_out))
-        secrets = _prepare_secrets(console_out, console_err, env)
+        masks = _prepare_masks(console_out, console_err, env)
         kind = _prepare_json_field(info, "error", "kind") if info else ""
         if kind in _PREPARE_TOLERATED_KINDS:
             # The preflight makes one sandbox attempt; every case's run
             # retries it, so a transient failure must not abort the eval.
             summary = _prepare_error_summary(
-                info, secrets, sandbox=(kind == "sandbox-cleanup"))
+                info, masks, sandbox=(kind == "sandbox-cleanup"))
             with _print_lock:
                 print(f"  WARNING: fullsend prepare failed ({summary}); "
                       "continuing, each case's run retries sandbox creation",
@@ -771,7 +805,7 @@ class FullsendRunner(EvalRunner):
         # reaches the error, redacted and bounded by
         # _prepare_console_note (GitHub's ::stop-commands:: can disable
         # add-mask, so the harness masks for itself).
-        head = (_prepare_error_summary(info, secrets)
+        head = (_prepare_error_summary(info, masks)
                 if info and kind else "")
         raise FullsendPrepareError(
             (f"{head}\n" if head else "")
@@ -1340,12 +1374,13 @@ def _neutralise_commands(text: str) -> str:
     return _ENCODED_NEWLINE_RE.sub(" ", _WORKFLOW_COMMAND_RE.sub(": ", text))
 
 
-def _present(text: str, secrets=()) -> str:
+def _present(text: str, secrets=(), max_chars: int = _MAX_STREAM_LINE_CHARS) -> str:
     """A console line as forwarded. A ``⚙`` line is rendered without its raw
     argument first (:func:`_render_tool_call`); ``secrets`` (the values of
     the credential-named environment variables and of the Actions
     ``::add-mask::`` declarations, merged and sorted longest first) are
-    masked wherever they appear; the line is cut at :data:`_MAX_STREAM_LINE_CHARS`
+    masked wherever they appear; the line is cut at ``max_chars``
+    (:data:`_MAX_STREAM_LINE_CHARS` for the live stream)
     and then, cut, redacted (:func:`_redact`) — in that order, so the
     redaction's cost is bounded by the cut, as a ``Bash`` program name read
     from the cut command is. The cut cannot expose anything:
@@ -1356,12 +1391,12 @@ def _present(text: str, secrets=()) -> str:
         text = _render_tool_call(text)
     for value in secrets:
         text = text.replace(value, "***")
-    cut = len(text) > _MAX_STREAM_LINE_CHARS
+    cut = len(text) > max_chars
     if cut:
-        text = text[:_MAX_STREAM_LINE_CHARS - 1]
+        text = text[:max_chars - 1]
     text = _neutralise_commands(_redact(text, cut=cut))
-    if cut or len(text) > _MAX_STREAM_LINE_CHARS:
-        text = text[:_MAX_STREAM_LINE_CHARS - 1] + "…"
+    if cut or len(text) > max_chars:
+        text = text[:max_chars - 1] + "…"
     return text
 
 

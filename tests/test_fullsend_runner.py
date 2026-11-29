@@ -87,10 +87,21 @@ FAKE_FULLSEND = textwrap.dedent('''\
             Path(os.environ["FAKE_FULLSEND_CHILD_PID"]).write_text(
                 str(child.pid))
             time.sleep(60)
+        # Raw text for stdout (before the JSON result line) and a bare echo
+        # of an environment variable's value on stderr, as a registry client
+        # printing the credential it pulls with would.
+        if os.environ.get("FAKE_FULLSEND_PREPARE_OUT_TEXT"):
+            print(os.environ["FAKE_FULLSEND_PREPARE_OUT_TEXT"])
+        echo = os.environ.get("FAKE_FULLSEND_PREPARE_ECHO_ENV")
+        if echo:
+            print("pulling with " + os.environ.get(echo, ""), file=sys.stderr)
         if os.environ.get("FAKE_FULLSEND_PREPARE_JSON"):
             # prepare --json: progress on stderr, one JSON object on the last
             # stdout line (also on failure), exit non-zero on failure.
             print("progress: resolving image", file=sys.stderr)
+            if os.environ.get("FAKE_FULLSEND_PREPARE_ERR_TEXT"):
+                print(os.environ["FAKE_FULLSEND_PREPARE_ERR_TEXT"],
+                      file=sys.stderr)
             payload = json.loads(os.environ["FAKE_FULLSEND_PREPARE_JSON"])
             print("not json noise")
             print(json.dumps(payload))
@@ -289,7 +300,9 @@ def fake_fullsend(fake_bin, tmp_path, monkeypatch):
                 "FAKE_FULLSEND_PREPARE_HANG", "FAKE_FULLSEND_CHILD_PID",
                 "FAKE_FULLSEND_PREPARE_ERR_TEXT", "FAKE_FULLSEND_MASK",
                 "FAKE_FULLSEND_NO_PREPARE", "FAKE_FULLSEND_PREPARE_JSON",
-                "FAKE_FULLSEND_PREPARE_KIND", "FAKE_FULLSEND_PREPARE_HINT"):
+                "FAKE_FULLSEND_PREPARE_KIND", "FAKE_FULLSEND_PREPARE_HINT",
+                "FAKE_FULLSEND_PREPARE_OUT_TEXT",
+                "FAKE_FULLSEND_PREPARE_ECHO_ENV"):
         monkeypatch.delenv(var, raising=False)
     return record
 
@@ -1795,7 +1808,9 @@ def _prepare_env(fake_bin, tmp_path, **extra):
                         "FAKE_FULLSEND_MASK", "FAKE_FULLSEND_NO_PREPARE",
                         "FAKE_FULLSEND_PREPARE_JSON",
                         "FAKE_FULLSEND_PREPARE_KIND",
-                        "FAKE_FULLSEND_PREPARE_HINT")}
+                        "FAKE_FULLSEND_PREPARE_HINT",
+                        "FAKE_FULLSEND_PREPARE_OUT_TEXT",
+                        "FAKE_FULLSEND_PREPARE_ECHO_ENV")}
     env.update({
         "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
         "AGENT_EVAL_RUNS_DIR": str(tmp_path / "runs"),
@@ -1940,6 +1955,35 @@ def test_before_all_env_reaches_prepare_and_cases(tmp_path, fake_bin):
     assert all(r["env"]["BEFORE_ALL_VAR"] == "from_before_all" for r in runs)
 
 
+def test_before_all_registry_password_is_masked_in_a_failed_preparation(
+        tmp_path, fake_bin):
+    """A credential-named variable a before_all hook outputs reaches prepare,
+    and a registry client echoing its value bare (no key naming it) has it
+    masked in the error the run prints."""
+    password = "registry-pass-9f8e7d6c"
+    project = _fullsend_case_project(tmp_path)
+    cfg = yaml.safe_load((project / "eval.yaml").read_text())
+    cfg["hooks"] = {"before_all": [{
+        "command": ("cat > \"$AGENT_EVAL_HOOK_OUTPUT\" <<'HOOKEOF'\n"
+                    "env:\n"
+                    f"  REGISTRY_PASSWORD: {password}\n"
+                    "HOOKEOF\n"),
+        "description": "Suite env output",
+    }]}
+    (project / "eval.yaml").write_text(yaml.dump(cfg))
+    env, _record, calls = _prepare_env(
+        fake_bin, tmp_path, FAKE_FULLSEND_PREPARE_FAIL="1",
+        FAKE_FULLSEND_PREPARE_KIND="registry-auth",
+        FAKE_FULLSEND_PREPARE_ECHO_ENV="REGISTRY_PASSWORD")
+    exec_result, _output_dir, _workspace = _run_execute(
+        project, env, parallelism=2)
+    assert exec_result.returncode == 1
+    assert "pulling with ***" in exec_result.stderr
+    assert password not in exec_result.stdout
+    assert password not in exec_result.stderr
+    assert [e["argv"][0] for e in _actual_calls(_read_calls(calls))] == ["prepare"]
+
+
 def test_prepare_does_not_inherit_fullsend_task(tmp_path, fake_bin):
     """A FULLSEND_TASK inherited by the harness process (some other run's
     task) must not reach the prepare child — prepare runs no agent — while
@@ -1987,7 +2031,9 @@ def test_prepare_failure_fails_the_run_before_any_case(tmp_path, fake_bin):
                                       "check runner.env FULLSEND_SANDBOX_IMAGE",
                                       FAKE_FULLSEND_MASK="masked-value-123456",
                                       FAKE_FULLSEND_PREPARE_ERR_TEXT=
-                                      "widget assembly failed unexpectedly")
+                                      "widget assembly failed unexpectedly",
+                                      FAKE_FULLSEND_PREPARE_ECHO_ENV=
+                                      "PREPARE_SECRET_TOKEN")
     exec_result, output_dir, workspace = _run_execute(project, env, parallelism=2)
     assert exec_result.returncode == 1
     assert "preparation failed before any case ran" in exec_result.stderr
@@ -2007,7 +2053,8 @@ def test_prepare_failure_fails_the_run_before_any_case(tmp_path, fake_bin):
     assert "opaque-token-abcdef" not in exec_result.stderr
     assert "masked-value-123456" not in exec_result.stdout
     assert "masked-value-123456" not in exec_result.stderr
-    assert "***" in exec_result.stderr
+    # The credential echoed bare (no key naming it) is masked in place.
+    assert "pulling with ***" in exec_result.stderr
     assert [e["argv"][0] for e in _actual_calls(_read_calls(calls))] == ["prepare"]
     assert not record.exists()  # no case reached the agent
     assert not (output_dir / "run_result.json").exists()
@@ -2020,12 +2067,21 @@ def test_prepare_failure_redacts_without_log_prefix(
         tmp_path, fake_fullsend, monkeypatch):
     """Without a log prefix nothing is streamed live at all; the captured
     console still reaches the error, filtered lines included, with the
-    echoed credential and the cross-stream mask value masked (#348)."""
+    echoed credential and the cross-stream mask value masked (#348). A mask
+    declaration is never printed with its payload, whether Actions would
+    register it (a short value, which the harness does not mask) or not (one
+    inside a ``::stop-commands::`` block)."""
     monkeypatch.setenv("FAKE_FULLSEND_PREPARE_FAIL", "1")
     monkeypatch.setenv("FAKE_FULLSEND_PREPARE_ERR_TEXT",
                        "widget assembly failed unexpectedly")
     monkeypatch.setenv("FAKE_FULLSEND_MASK", "masked-value-123456")
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_OUT_TEXT", "\n".join((
+        "::add-mask::abc123",
+        "::stop-commands::pause",
+        "::add-mask::opaque-sensitive-value",
+        "::pause::")))
     monkeypatch.setenv("PREPARE_SECRET_TOKEN", "opaque-token-abcdef")
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_ECHO_ENV", "PREPARE_SECRET_TOKEN")
     runner = _runner(tmp_path)  # no log_prefix: no live forwarding
     with pytest.raises(FullsendPrepareError) as excinfo:
         runner.prepare()
@@ -2035,7 +2091,105 @@ def test_prepare_failure_redacts_without_log_prefix(
     assert "widget assembly failed unexpectedly" in message
     assert "opaque-token-abcdef" not in message
     assert "masked-value-123456" not in message
-    assert "***" in message
+    # The credential echoed bare is masked in place.
+    assert "pulling with ***" in message
+    # Neither declaration payload survives; the declaration is still shown,
+    # neutralised and with the value replaced.
+    assert "abc123" not in message
+    assert "opaque-sensitive-value" not in message
+    assert ": :add-mask: :***" in message
+
+
+_DIAGNOSTIC_TAIL = "set FULLSEND_SANDBOX_IMAGE to an image the runner can reach"
+
+
+def test_prepare_long_stderr_diagnostic_keeps_its_tail(
+        tmp_path, fake_fullsend, monkeypatch):
+    """A diagnostic longer than a live-stream line (200 characters) keeps the
+    part that says what to do, bounded by the preparation line limit."""
+    diagnostic = ("registry lookup failed: " + "layer-sha " * 40
+                  + _DIAGNOSTIC_TAIL)
+    assert 400 < len(diagnostic) < fullsend_mod._MAX_PREPARE_LINE_CHARS
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_FAIL", "nojson")
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_ERR_TEXT", diagnostic)
+    with pytest.raises(FullsendPrepareError) as excinfo:
+        _runner(tmp_path).prepare()
+    assert diagnostic in str(excinfo.value)
+
+
+def test_prepare_diagnostic_line_is_bounded(tmp_path, fake_fullsend, monkeypatch):
+    limit = fullsend_mod._MAX_PREPARE_LINE_CHARS
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_FAIL", "nojson")
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_ERR_TEXT",
+                       "registry lookup failed: " + "layer-sha " * 400)
+    with pytest.raises(FullsendPrepareError) as excinfo:
+        _runner(tmp_path).prepare()
+    line = next(line for line in str(excinfo.value).splitlines()
+                if line.startswith("registry lookup failed"))
+    assert len(line) == limit and line.endswith("…")
+
+
+@pytest.mark.parametrize("kind", ["image-unresolvable", "sandbox-preflight"])
+def test_prepare_long_json_hint_keeps_its_tail(
+        tmp_path, fake_fullsend, monkeypatch, capsys, kind):
+    """A long actionable ``error.hint`` survives whole in a fatal error and in
+    an advisory warning, both bounded."""
+    hint = ("check the registry mirror configuration: "
+            + "mirror-entry " * 35 + _DIAGNOSTIC_TAIL)
+    assert 400 < len(hint) < fullsend_mod._MAX_PREPARE_LINE_CHARS
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_JSON", _prepare_json(
+        ok=False, error={"kind": kind, "message": "it broke", "hint": hint}))
+    if kind == "sandbox-preflight":
+        _runner(tmp_path).prepare()
+        assert hint in capsys.readouterr().out
+        return
+    with pytest.raises(FullsendPrepareError) as excinfo:
+        _runner(tmp_path).prepare()
+    assert f"{kind}; it broke; {hint}\n" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("kind", ["image-unresolvable", "sandbox-preflight"])
+@pytest.mark.parametrize("value, fragments", [
+    # a line separator splits the value when the stream is split into lines
+    ("pull\u2028secret-value-1",
+     ("pull\u2028secret-value-1", "pullsecret-value-1")),
+    # terminal control in the value; printed bare it is the stripped text
+    ("tok\x1b[0men-value-12345", ("tok\x1b[0men-value-12345", "token-value-12345")),
+    # an encoded line break: the value and each of its lines are masked
+    ("line-one-value-1%0Aline-two-value-2",
+     ("line-one-value-1", "line-two-value-2")),
+])
+def test_prepare_cross_stream_masks_survive_normalisation(
+        tmp_path, fake_fullsend, monkeypatch, capsys, kind, value, fragments):
+    """A value registered with ``::add-mask::`` stays masked in the console
+    note and in the JSON summary — fatal error or advisory warning — when it
+    is printed with its control characters or line separators, or without
+    them: the masks are applied to the whole original streams before they
+    are split or stripped, and their normalised forms afterwards."""
+    decoded = value.replace("%0A", "\n")
+    stdout_echo = "stdout echo " + decoded
+    stderr_echo = "\n".join(f"stderr echo {fragment}" for fragment in
+                            (decoded, *fragments))
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_OUT_TEXT",
+                       f"::add-mask::{value}\n{stdout_echo}")
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_ERR_TEXT", stderr_echo)
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_JSON", _prepare_json(
+        ok=False, error={"kind": kind, "message": f"denied for {decoded}",
+                         "hint": f"retry without {fragments[-1]}"}))
+    if kind == "sandbox-preflight":
+        _runner(tmp_path).prepare()
+        shown = capsys.readouterr().out
+    else:
+        with pytest.raises(FullsendPrepareError) as excinfo:
+            _runner(tmp_path).prepare()
+        shown = str(excinfo.value)
+        # The console note carries the echoes, masked in place.
+        assert "stdout echo ***" in shown
+        assert "stderr echo ***" in shown
+    assert "denied for ***" in shown
+    for fragment in (decoded, *fragments):
+        assert fragment not in shown
+        assert fragment.replace("\u2028", "") not in shown
 
 
 @pytest.mark.parametrize("kind", ["sandbox-preflight", "sandbox-cleanup"])
@@ -2045,12 +2199,12 @@ def test_advisory_prepare_failure_warns_and_cases_run(tmp_path, fake_bin, kind):
     failed cleanup, the sandbox left behind: both cases still run and the
     run exits 0."""
     project = _fullsend_case_project(tmp_path)
-    env, record, calls = _prepare_env(
+    env, _record, calls = _prepare_env(
         fake_bin, tmp_path, FAKE_FULLSEND_ARTIFACTS="1",
         FAKE_FULLSEND_PREPARE_FAIL="1", FAKE_FULLSEND_PREPARE_KIND=kind,
         FAKE_FULLSEND_PREPARE_HINT="raise sandbox_timeout_seconds",
         FAKE_FULLSEND_MASK="masked-value-123456")
-    exec_result, output_dir, workspace = _run_execute(project, env, parallelism=2)
+    exec_result, output_dir, _workspace = _run_execute(project, env, parallelism=2)
     assert exec_result.returncode == 0, exec_result.stderr
 
     entries = _actual_calls(_read_calls(calls))

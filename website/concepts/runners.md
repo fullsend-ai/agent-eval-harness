@@ -404,32 +404,14 @@ runner:
 **Prerequisites.** fullsend ≥ 0.48, a running OpenShell gateway with podman, and the
 agent's own credentials on the host (for rfe-creator: a Vertex service-account key).
 
-In case mode, before the first case, the harness runs `fullsend prepare <agent>` once
-— only when at least two selected cases run concurrently; a single case or a
-sequential run (parallelism 1) skips it —
-with the same binary, agent, `--fullsend-dir` and the environment the cases
-start from (`execution.env`, `runner.env`, `before_all` hook env), so
-the sandbox image is resolved and warmed from that starting environment,
-once instead of once per concurrent case. `before_each` hook env is not part
-of that environment (per-case hooks run after prepare): values affecting the
-image resolution or the registry authentication belong in `runner.env` /
-`execution.env` or `before_all`, not per case. Of `runner.extra_args`
-only `--forge`, `--event-file`, repeatable `--env-file` and `--offline` are
-forwarded to prepare (the runs keep all of them); a relative env or event file
-is resolved against the harness's working directory by prepare and against the
-case workspace by each run. A `fullsend` without the `prepare` subcommand runs
-unprepared with a `WARNING`, and so does a `sandbox-preflight` /
-`sandbox-cleanup` failure of `prepare --json` (the preflight makes a single
-sandbox attempt; every case's run retries sandbox creation). Any other
-preparation failure — an unknown error kind included — fails the run before any
-case starts, with fullsend's captured output included in the error, redacted and
-bounded, and is bounded at 1800 s independently of `execution.timeout`.
-The preparation is reported as `Preparing:` / `Prepared (Ns)` /
-`Preparation FAILED (exit N) (Ns)` lines under the log prefix. See
-[`runner`](../reference/config/runner.md#agent-fullsend_dir-binary-extra_args-term_grace_s)
-for the forwarded flags, the fatal and advisory error kinds and the details.
-Batch mode has a single invocation and does not prepare; multi-step pipelines
-are not prepared either (their steps may override the runner per step).
+In case mode, when at least two selected cases run concurrently, the harness first
+runs `fullsend prepare <agent>` once. That resolves and pulls the sandbox image once
+instead of once per concurrent case, and a failed preparation (other than a single-attempt sandbox
+preflight failure, which only warns) stops the run before any case starts. Values that
+select the image or authenticate the pull (`FULLSEND_SANDBOX_IMAGE`, registry
+credentials) belong in `runner.env`, `execution.env` or a `before_all` hook, not in
+`before_each`. See [`runner`](../reference/config/runner.md#agent-fullsend_dir-binary-extra_args-term_grace_s)
+for the forwarded flags, the error kinds and the diagnostic output.
 
 Per case (or once per batch) the runner:
 
