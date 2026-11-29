@@ -392,28 +392,51 @@ particular ones affecting the sandbox image resolution (e.g.
 reach the cases but not the preparation. Put such shared values in
 `runner.env` / `execution.env` or in a `before_all` hook instead.
 
-`runner.extra_args` is **not** passed to prepare — the harness does not guess
-which of them are image-relevant, and fullsend auto-detects the forge from the
-CI environment (a GitHub Actions workflow needs no flag). When
-`extra_args` are present the harness prints a `WARNING`: options that change
-the image — an explicit `--forge` on another platform, an `--event-file` or
-`--env-file` — may make prepare resolve a different sandbox image than the
-runs.
+**Forwarded `extra_args`.** Of `runner.extra_args`, only the flags that change
+what prepare resolves and that it supports are forwarded to it, after its fixed
+arguments, in their original order and spelling:
+
+| Flag | Forms | Repeatable |
+|---|---|---|
+| `--forge` | `--forge github`, `--forge=github` | no |
+| `--event-file` | `--event-file f.json`, `--event-file=f.json` | no |
+| `--env-file` | `--env-file f.env`, `--env-file=f.env` | yes |
+| `--offline` | `--offline` | no |
+
+Every other argument (for example `--keep-sandbox`) is a run-only option and is
+not passed to prepare. The runs keep all the original `extra_args`. The harness
+resolves nothing itself: a **relative** `--env-file` or `--event-file` path
+reaches prepare unchanged and is resolved against the **harness's working
+directory**, while each run resolves it against its **case workspace** — use
+absolute paths when both must name the same file.
+
+**Progress and outcome.** Under the log prefix the harness prints
+`<prefix> | Preparing: <command>` before the call and, after it,
+`<prefix> | Prepared (Ns)` or `<prefix> | Preparation FAILED (exit N) (Ns)`
+(the duration is the call's).
 
 The harness runs `prepare` with `--json` and reads the result object on the
-last line of its stdout. A `fullsend` that does not provide the `prepare`
+last non-empty line of its stdout; an exit code of 0 succeeds whatever that
+output says. A `fullsend` that does not provide the `prepare`
 subcommand (probed with `prepare --help`) is not a failure: a `WARNING` says
 the cases will pull the sandbox image concurrently, and the run goes on
-(fullsend-ai/fullsend `012eb5d6` or later ships `prepare`). Preflight failures
-with `error.kind` `sandbox-preflight` or `sandbox-cleanup` are also only a
-`WARNING` (kind, message, hint, and for `sandbox-cleanup` the sandbox left
-behind): the preflight makes a single sandbox attempt, while every case's own
-`fullsend run` retries it. Any other preparation failure — another
-`error.kind` (`configuration`, `openshell-unavailable`, `gateway-unavailable`,
-`image-unresolvable`, `registry-auth`, `disk-space`, `canceled`), the harness
-timeout, a launch error, or a non-zero exit without that JSON — fails the run
-before any case starts, with the `error.kind`, message and hint leading the
-error when fullsend gave them. What fullsend printed on stdout and stderr is captured and
+(fullsend-ai/fullsend `012eb5d6` or later ships `prepare`).
+
+| `error.kind` | Effect |
+|---|---|
+| `sandbox-preflight` | `WARNING`; the cases run |
+| `sandbox-cleanup` | `WARNING` (names the sandbox left behind, `preflight.sandbox`); the cases run |
+| `configuration`, `openshell-unavailable`, `gateway-unavailable`, `image-unresolvable`, `registry-auth`, `disk-space`, `canceled` | fatal: the run fails before any case starts |
+| any other kind (a newer fullsend's) | fatal |
+
+The two advisory kinds name a problem of the preflight's own throwaway
+sandbox. The upstream preflight makes **a single** sandbox creation attempt and
+waits up to fullsend's `sandbox_timeout_seconds` for it, while every case's own
+`fullsend run` retries sandbox creation, so the harness warns (kind, message
+and hint) and carries on. The harness timeout, a launch error, or a non-zero
+exit without a valid result object are fatal too. A fatal failure leads the
+error with the `error.kind`, message and hint when fullsend gave them,
+then the console note. What fullsend printed on stdout and stderr is captured and
 included in the failure error, redacted and bounded: terminal control
 sequences are stripped, and the values of the credential-named variables of
 fullsend's environment and of the Actions `::add-mask::` declarations in the

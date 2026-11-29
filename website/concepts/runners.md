@@ -413,20 +413,23 @@ the sandbox image is resolved and warmed from that starting environment,
 once instead of once per concurrent case. `before_each` hook env is not part
 of that environment (per-case hooks run after prepare): values affecting the
 image resolution or the registry authentication belong in `runner.env` /
-`execution.env` or `before_all`, not per case. `runner.extra_args` is not
-passed to prepare (fullsend auto-detects the
-forge from the CI environment); when `extra_args` are present a `WARNING`
-notes that they may make prepare resolve a different image than the runs. A
-`fullsend` without the `prepare` subcommand runs unprepared with a `WARNING`,
-and so does a `sandbox-preflight` / `sandbox-cleanup` failure of
-`prepare --json` (every case's run retries sandbox creation). Any other
-preparation failure fails the run before any case starts, with
-fullsend's captured output included in the error, redacted and bounded
-(credential-named environment values and Actions `::add-mask::` values
-masked), and is bounded at 1800 s independently of
-`execution.timeout`. Batch mode has a single invocation and does not prepare;
-multi-step pipelines are not prepared either (their steps may override the
-runner per step).
+`execution.env` or `before_all`, not per case. Of `runner.extra_args`
+only `--forge`, `--event-file`, repeatable `--env-file` and `--offline` are
+forwarded to prepare (the runs keep all of them); a relative env or event file
+is resolved against the harness's working directory by prepare and against the
+case workspace by each run. A `fullsend` without the `prepare` subcommand runs
+unprepared with a `WARNING`, and so does a `sandbox-preflight` /
+`sandbox-cleanup` failure of `prepare --json` (the preflight makes a single
+sandbox attempt; every case's run retries sandbox creation). Any other
+preparation failure — an unknown error kind included — fails the run before any
+case starts, with fullsend's captured output included in the error, redacted and
+bounded, and is bounded at 1800 s independently of `execution.timeout`.
+The preparation is reported as `Preparing:` / `Prepared (Ns)` /
+`Preparation FAILED (exit N) (Ns)` lines under the log prefix. See
+[`runner`](../reference/config/runner.md#agent-fullsend_dir-binary-extra_args-term_grace_s)
+for the forwarded flags, the fatal and advisory error kinds and the details.
+Batch mode has a single invocation and does not prepare; multi-step pipelines
+are not prepared either (their steps may override the runner per step).
 
 Per case (or once per batch) the runner:
 

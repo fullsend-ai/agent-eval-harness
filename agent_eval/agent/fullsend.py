@@ -413,6 +413,35 @@ def _prepare_secrets(stdout: str, stderr: str, env: dict) -> tuple:
         key=lambda value: (-len(value), value)))
 
 
+# ``runner.extra_args`` flags that change what ``fullsend prepare`` resolves
+# (the forge, the event and environment files, offline mode) and that it
+# accepts. Every other extra_arg is a run-only option.
+_PREPARE_VALUE_FLAGS = frozenset({"--forge", "--event-file", "--env-file"})
+_PREPARE_BOOL_FLAGS = frozenset({"--offline"})
+
+
+def _prepare_extra_args(extra_args) -> list:
+    """The ``runner.extra_args`` ``fullsend prepare`` understands, in their
+    original order and spelling: ``--forge``, ``--event-file``, ``--env-file``
+    (repeatable), each as ``--flag value`` or ``--flag=value``, and
+    ``--offline``. Anything else is left out."""
+    forwarded = []
+    args = list(extra_args or ())
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        name = arg.split("=", 1)[0]
+        if name in _PREPARE_BOOL_FLAGS:
+            forwarded.append(arg)
+        elif name in _PREPARE_VALUE_FLAGS:
+            forwarded.append(arg)
+            if arg == name and index + 1 < len(args):
+                index += 1
+                forwarded.append(args[index])
+        index += 1
+    return forwarded
+
+
 def _prepare_console_note(stdout: str, stderr: str, env: dict) -> str:
     """Redact captured preparation output before including it in an error.
 
@@ -652,12 +681,16 @@ class FullsendRunner(EvalRunner):
         run by the time per-case hooks execute): environment values that
         affect the image resolution or the registry authentication the pull
         needs belong in ``runner.env`` / ``execution.env`` or a
-        ``before_all`` hook, not per case. ``runner.extra_args`` is not
-        passed to prepare (the harness does not guess which of them are
-        image-relevant), so an option that changes the image may make the
-        runs resolve a different one; fullsend auto-detects the forge from
-        the CI environment, so a GitHub Actions workflow needs no flag, and
-        a warning says when extra_args are present.
+        ``before_all`` hook, not per case. Of ``runner.extra_args`` only
+        the flags prepare supports are forwarded (:func:`_prepare_extra_args`:
+        ``--forge``, ``--event-file``, repeatable ``--env-file`` and
+        ``--offline``); the runs keep all of them. Relative file paths are
+        passed unchanged: prepare resolves them against the harness's
+        working directory, a run against its case workspace.
+
+        With a log prefix the call is announced and its outcome reported
+        the way a run is (``Preparing: <cmd>``, then ``Prepared (Ns)`` or
+        ``Preparation FAILED (exit N) (Ns)``).
 
         Everything else is :meth:`_run`, the run path's own machinery: the
         same console capture (live, credential-masked forwarding under the
@@ -695,22 +728,25 @@ class FullsendRunner(EvalRunner):
                       "concurrently; fullsend-ai/fullsend 012eb5d6 or later "
                       "ships 'prepare'", flush=True)
             return
-        if self._extra_args:
-            # Values are not echoed: an extra_arg can carry anything.
-            with _print_lock:
-                print("  WARNING: fullsend prepare does not receive "
-                      "runner.extra_args; when they change the image "
-                      "(an explicit --forge on another platform, an "
-                      "--event-file or --env-file), prepare may resolve a "
-                      "different sandbox image than the runs", flush=True)
         cmd = [self._binary, "prepare", self._agent,
-               "--fullsend-dir", self._fullsend_dir, "--json"]
-        # cwd is immaterial: prepare takes only absolute paths, and _run
-        # supplies the run's capture, masking and process-group teardown
-        # unchanged.
-        returncode, console_out, console_err, _duration, note = self._run(
+               "--fullsend-dir", self._fullsend_dir, "--json",
+               *_prepare_extra_args(self._extra_args)]
+        if self._log_prefix:
+            with _print_lock:
+                print(f"  {self._log_prefix} | Preparing: {' '.join(cmd)[:120]}",
+                      flush=True)
+        # cwd is the harness's: a relative --env-file / --event-file resolves
+        # against it. _run supplies the run's capture, masking and
+        # process-group teardown unchanged.
+        returncode, console_out, console_err, duration, note = self._run(
             cmd, Path.cwd(), env,
             _PREPARE_TIMEOUT_S if timeout_s is None else timeout_s)
+        if self._log_prefix:
+            status = ("Prepared" if returncode == 0
+                      else f"Preparation FAILED (exit {returncode})")
+            with _print_lock:
+                print(f"  {self._log_prefix} | {status} ({duration:.0f}s)",
+                      flush=True)
         if returncode == 0:
             return
         # --json puts one object on the last stdout line, on failure too.
