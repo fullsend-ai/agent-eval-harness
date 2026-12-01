@@ -2046,12 +2046,12 @@ def _execute_per_case(args, config, runner, runner_cls,
         # cases actually run concurrently: concurrent cold pulls of the
         # sandbox image are a possible contributor to runner disk exhaustion
         # (#348), and a single case or a sequential run has no concurrent
-        # pull to race. A preparation failure fails the run before a case
-        # starts, so it is never silently bypassed. A multi-step pipeline is
-        # prepared too, unless every step declares its own runner: a step
-        # without one inherits the top-level runner and needs its image
-        # warmed, so only a pipeline whose steps all override it never runs
-        # the top-level runner.
+        # pull to race. A fatal preparation failure fails the run before a
+        # case starts; an old binary and the advisory kinds warn and
+        # continue. A multi-step pipeline is prepared too, unless every step
+        # declares its own runner: a step without one inherits the top-level
+        # runner and needs its image warmed, so only a pipeline whose steps
+        # all override it never runs the top-level runner.
         prepare = getattr(runner, "prepare", None)
         concurrent_cases = len(case_order) > 1 and effective_parallelism > 1
         steps = config.execution.steps

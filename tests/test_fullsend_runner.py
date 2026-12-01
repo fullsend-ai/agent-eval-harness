@@ -74,6 +74,10 @@ FAKE_FULLSEND = textwrap.dedent('''\
               file=sys.stderr)
         sys.exit(1)
     if argv == ["prepare", "--help"]:
+        if os.environ.get("FAKE_FULLSEND_PROBE_HANG"):
+            # A probe that never answers: the harness's probe timeout must
+            # fall through to the real call.
+            time.sleep(60)
         print("Usage: fullsend prepare <agent>")
         sys.exit(0)
 
@@ -98,22 +102,26 @@ FAKE_FULLSEND = textwrap.dedent('''\
         if echo:
             print("pulling with " + os.environ.get(echo, ""), file=sys.stderr)
         if os.environ.get("FAKE_FULLSEND_PREPARE_JSON"):
-            # prepare --json: progress on stderr, one JSON object on the last
-            # stdout line (also on failure), exit non-zero on failure.
+            # prepare --json: progress on stderr, one JSON object at the end
+            # of stdout (also on failure), exit non-zero on failure. Like the
+            # real CLI it is pretty-printed (json.Encoder, two-space indent);
+            # FAKE_FULLSEND_PREPARE_COMPACT=1 prints it on one line.
             print("progress: resolving image", file=sys.stderr)
             if os.environ.get("FAKE_FULLSEND_PREPARE_ERR_TEXT"):
                 print(os.environ["FAKE_FULLSEND_PREPARE_ERR_TEXT"],
                       file=sys.stderr)
             payload = json.loads(os.environ["FAKE_FULLSEND_PREPARE_JSON"])
+            _indent = (None if os.environ.get("FAKE_FULLSEND_PREPARE_COMPACT")
+                       else 2)
             print("not json noise")
-            print(json.dumps(payload))
+            print(json.dumps(payload, indent=_indent))
             sys.exit(0 if payload.get("ok") else 1)
         if os.environ.get("FAKE_FULLSEND_PREPARE_FAIL"):
             # Like the real CLI on failure: may echo a credential from its
             # environment, declare an Actions mask value on stdout that also
             # appears on stderr, and print arbitrary diagnostics the live
             # console filter would drop. With --json (the harness always
-            # passes it) progress stays on stderr and the last stdout line
+            # passes it) progress stays on stderr and the end of stdout
             # is the result object; FAIL=nojson leaves it out, as a crash
             # before the result would.
             print("::add-mask::" + os.environ.get("FAKE_FULLSEND_MASK", ""))
@@ -134,7 +142,7 @@ FAKE_FULLSEND = textwrap.dedent('''\
                         "hint": os.environ.get("FAKE_FULLSEND_PREPARE_HINT", ""),
                     },
                     "preflight": {"sandbox": "left-behind-sbx"},
-                }))
+                }, indent=2))
             sys.exit(1)
         print("✓ image ready (fake)")
         sys.exit(0)
@@ -4986,7 +4994,7 @@ def test_prepare_skips_with_warning_when_binary_has_no_prepare(
     out = capsys.readouterr().out
     assert "WARNING" in out
     assert "no 'prepare' subcommand" in out
-    assert "012eb5d6" in out
+    assert "v0.58.0" in out
     # Only the capability probe ran; the real prepare never did.
     assert [e["argv"] for e in _read_calls(calls)] == [["prepare", "--help"]]
     assert _prepare_calls(_read_calls(calls)) == []
@@ -5009,6 +5017,74 @@ def test_prepare_probe_launch_error_falls_through_to_the_real_call(tmp_path):
     with pytest.raises(FullsendPrepareError) as excinfo:
         runner.prepare()
     assert "No such file or directory" in str(excinfo.value)
+
+
+def test_prepare_probe_timeout_falls_through_to_the_real_call(
+        tmp_path, fake_fullsend, monkeypatch):
+    """A probe that never answers says nothing about the binary's age: after
+    the probe timeout the real ``prepare`` runs and reports its own result."""
+    calls = tmp_path / "calls.jsonl"
+    monkeypatch.setenv("FAKE_FULLSEND_CALLS", str(calls))
+    monkeypatch.setenv("FAKE_FULLSEND_PROBE_HANG", "1")
+    monkeypatch.setattr(fullsend_mod, "_PROBE_TIMEOUT_S", 0.5)
+    _runner(tmp_path).prepare()
+    (entry,) = _prepare_calls(_read_calls(calls))
+    assert entry["argv"][-1] == "--json"
+
+
+@pytest.mark.parametrize("stdout, expected_info, expected_rest", [
+    # compact: one line
+    ('{"ok": false, "error": {"kind": "x"}}',
+     {"ok": False, "error": {"kind": "x"}}, ""),
+    # pretty-printed, as fullsend writes it
+    ('{\n  "ok": false,\n  "error": {\n    "kind": "x"\n  }\n}\n',
+     {"ok": False, "error": {"kind": "x"}}, ""),
+    # a preceding workflow-command line stays in the rest
+    ('::add-mask::s3cret\n{\n  "ok": false\n}\n',
+     {"ok": False}, "::add-mask::s3cret"),
+    ('noise\n{"ok": false}', {"ok": False}, "noise"),
+])
+def test_parse_prepare_json_accepts_the_trailing_object(
+        stdout, expected_info, expected_rest):
+    info, rest = fullsend_mod._parse_prepare_json(stdout)
+    assert info == expected_info
+    assert rest == expected_rest
+
+
+@pytest.mark.parametrize("stdout", [
+    "",
+    "just junk",
+    "{\n  not json\n}\n",
+    '{"ok": false}\ntrailing junk',
+    "[1, 2]",
+    "x\n[\n  1\n]\n",
+    "x\n{\n  \"a\": " + "[" * 100000,
+])
+def test_parse_prepare_json_rejects_everything_else(stdout):
+    assert fullsend_mod._parse_prepare_json(stdout) == (None, stdout)
+
+
+def test_prepare_compact_json_object_still_parses(
+        tmp_path, fake_fullsend, monkeypatch):
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_COMPACT", "1")
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_JSON", _prepare_json(
+        ok=False,
+        error={"kind": "registry-auth", "message": "pull denied",
+               "hint": "log in"}))
+    with pytest.raises(FullsendPrepareError) as excinfo:
+        _runner(tmp_path).prepare()
+    assert "pull denied" in str(excinfo.value)
+
+
+def test_prepare_object_without_error_kind_keeps_the_console(
+        tmp_path, fake_fullsend, monkeypatch):
+    """A parsed object with no usable ``error.kind`` is not summarised, so it
+    must stay in the captured console rather than be dropped with ``rest``."""
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_JSON", _prepare_json(
+        ok=False, detail="distinctive-object-text"))
+    with pytest.raises(FullsendPrepareError) as excinfo:
+        _runner(tmp_path).prepare()
+    assert "distinctive-object-text" in str(excinfo.value)
 
 
 @pytest.mark.parametrize("kind", ["sandbox-preflight", "sandbox-cleanup"])

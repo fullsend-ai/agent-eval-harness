@@ -368,23 +368,26 @@ _PREPARE_TOLERATED_KINDS = frozenset({"sandbox-preflight", "sandbox-cleanup"})
 
 
 def _parse_prepare_json(stdout: str):
-    """``(info, rest)``: the JSON object on the last non-empty line of
-    ``fullsend prepare --json`` stdout and the stdout without that line;
-    ``(None, stdout)`` when that line is not a JSON object. Lines are split
-    at ``\\n`` only, so ``rest`` is an exact prefix of the raw stdout: no other
-    line separator is rewritten before the diagnostics are redacted."""
-    lines = (stdout or "").split("\n")
-    for index in range(len(lines) - 1, -1, -1):
-        if not lines[index].strip():
-            continue
-        try:
-            info = json.loads(lines[index])
-        except ValueError:
-            break
-        if isinstance(info, dict):
-            return info, "\n".join(lines[:index])
-        break
-    return None, stdout or ""
+    """``(info, rest)``: the JSON object ``fullsend prepare --json`` prints at
+    the end of stdout and the stdout before it; ``(None, stdout)`` when there
+    is no such object. fullsend pretty-prints the object over several lines
+    (two-space indent), so it is the text from the last line that starts with
+    ``{`` at column 0 to the end of stdout (a compact one-line object parses
+    the same way); only a JSON object is accepted. Lines are split at ``\\n``
+    only, so ``rest`` is an exact prefix of the raw stdout: no other line
+    separator is rewritten before the diagnostics are redacted."""
+    text = stdout or ""
+    start = text.rfind("\n{") + 1 if "\n{" in text else (
+        0 if text.startswith("{") else -1)
+    if start < 0:
+        return None, text
+    try:
+        info = json.loads(text[start:])
+    except (ValueError, RecursionError):
+        return None, text
+    if not isinstance(info, dict):
+        return None, text
+    return info, text[:max(start - 1, 0)]
 
 
 def _prepare_json_field(info: dict, *path) -> str:
@@ -759,7 +762,7 @@ class FullsendRunner(EvalRunner):
                 print(f"  WARNING: {self._binary} has no 'prepare' "
                       "subcommand, so the sandbox image is not prepared "
                       "before the cases and they will pull it "
-                      "concurrently; fullsend-ai/fullsend 012eb5d6 or later "
+                      "concurrently; fullsend-ai/fullsend v0.58.0 or later "
                       "ships 'prepare'", flush=True)
             return
         cmd = [self._binary, "prepare", self._agent,
@@ -783,7 +786,8 @@ class FullsendRunner(EvalRunner):
                       flush=True)
         if returncode == 0:
             return
-        # --json puts one object on the last stdout line, on failure too.
+        # --json prints one pretty-printed object at the end of stdout, on
+        # failure too.
         # The harness timeout and a launch error (return code -1, a note)
         # carry none and fail as before.
         info, rest = (_parse_prepare_json(console_out)
@@ -811,7 +815,10 @@ class FullsendRunner(EvalRunner):
             (f"{head}\n" if head else "")
             + "fullsend prepare failed"
             + (f"\n{note}" if note else "")
-            + _prepare_console_note(rest, console_err, env))
+            # The parsed object is dropped from the console only when its
+            # head carries it; one without a usable error.kind stays in.
+            + _prepare_console_note(rest if head else console_out,
+                                    console_err, env))
 
     def _has_prepare(self, env: dict) -> bool:
         """Whether the binary has a ``prepare`` subcommand. Cobra answers

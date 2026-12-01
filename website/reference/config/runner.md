@@ -374,7 +374,7 @@ load time on `execution.prompt` configs and on an agent judge's `agent.runner`
 ```
 
 In case mode the harness first runs `<binary> prepare <agent> --fullsend-dir <abs
-fullsend_dir>` **once, before the cases** — but only when at least two
+fullsend_dir> --json [forwarded flags]` **once, before the cases** — but only when at least two
 selected cases actually run concurrently (`--parallelism` /
 `execution.parallelism` greater than 1 and more than one selected case): a
 single case or a sequential run has no concurrent pull to race, so prepare is
@@ -416,12 +416,12 @@ absolute paths when both must name the same file.
 `<prefix> | Prepared (Ns)` or `<prefix> | Preparation FAILED (exit N) (Ns)`
 (the duration is the call's).
 
-The harness runs `prepare` with `--json` and reads the result object on the
-last non-empty line of its stdout; an exit code of 0 succeeds whatever that
-output says. A `fullsend` that does not provide the `prepare`
+The harness runs `prepare` with `--json` and reads the result: the
+pretty-printed JSON object fullsend prints on stdout; an exit code of 0
+succeeds whatever that output says. A `fullsend` that does not provide the `prepare`
 subcommand (probed with `prepare --help`) is not a failure: a `WARNING` says
 the cases will pull the sandbox image concurrently, and the run goes on
-(fullsend-ai/fullsend `012eb5d6` or later ships `prepare`).
+(fullsend-ai/fullsend `v0.58.0` or later ships `prepare`).
 
 | `error.kind` | Effect |
 |---|---|
@@ -434,11 +434,11 @@ The two advisory kinds name a problem of the preflight's own throwaway
 sandbox. The upstream preflight makes **a single** sandbox creation attempt and
 waits up to fullsend's `sandbox_timeout_seconds` for it, while every case's own
 `fullsend run` retries sandbox creation, so the harness warns (kind, message
-and hint) and carries on. The harness timeout, a launch error, or a non-zero
+and hint, not the captured console) and carries on. The harness timeout, a launch error, or a non-zero
 exit without a valid result object are fatal too. A fatal failure leads the
 error with the `error.kind`, message and hint when fullsend gave them,
 then the console note. What fullsend printed on stdout and stderr is captured and
-included in the failure error (and the advisory `WARNING`), redacted and
+included in the failure error (the advisory `WARNING` does not carry it), redacted and
 bounded. The values of the credential-named variables of fullsend's
 environment and of the Actions `::add-mask::` declarations in the output are
 masked first, in the whole captured streams as fullsend emitted them (before
@@ -479,8 +479,8 @@ is not read. All iterations' streams and subagent transcripts are mapped. fullse
 aborts before the pre-script when a `${VAR}` the agent's harness references is unset
 on the host, so that harness may only reference these variables or ones from the
 caller's environment. Requires fullsend ≥ 0.48, a running OpenShell gateway with
-podman, and the agent's own credentials on the host; preparation is conditional on
-binary support (a fullsend without `prepare` warns and skips it). Keep the fullsend harness's
+podman, and the agent's own credentials on the host; preparation needs ≥ 0.58.0, an older
+binary prints a WARNING and skips it. Keep the fullsend harness's
 `timeout_minutes` below `execution.timeout`. `max_budget_usd` is a hint only, because
 the fullsend harness enforces its own budget. See the
 [runners concept](../../concepts/runners.md#fullsend) for the result mapping.

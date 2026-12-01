@@ -403,8 +403,7 @@ runner:
 
 **Prerequisites.** fullsend ≥ 0.48, a running OpenShell gateway with podman, and the
 agent's own credentials on the host (for rfe-creator: a Vertex service-account key).
-Preparation (below) is conditional on binary support: a fullsend without the `prepare`
-subcommand warns and skips it.
+Preparation (below) needs ≥ 0.58.0; an older binary prints a WARNING and skips it.
 
 When at least two selected cases run concurrently, the harness first runs
 `fullsend prepare <agent>` once, so the sandbox image is resolved and pulled once instead of
