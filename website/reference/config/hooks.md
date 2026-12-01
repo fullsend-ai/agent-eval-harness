@@ -134,7 +134,10 @@ in the working directory still works for the phases that run **before** the agen
 
 - **`env`** — merged into the environment of the **agent invocation** for that
   case (or all cases, for `before_all`). Use it to pass a freshly minted token or
-  a dynamically assigned port to the skill under test.
+  a dynamically assigned port to the skill under test. With the `fullsend` runner,
+  preparation runs after `before_all` and before `before_each`, so image or registry
+  values it needs must come from shared env (`runner.env`, `execution.env` or
+  `before_all` output), not `before_each`.
 - **`data`** — persisted to `hook_outputs.yaml` in the run directory and exposed
   to [judges](judges.md) as `outputs["hook_outputs"]`.
 

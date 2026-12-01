@@ -373,6 +373,95 @@ load time on `execution.prompt` configs and on an agent judge's `agent.runner`
   [--model <model>] [--effort <effort>] --output-dir <workspace>/.fullsend-runs <extra_args>
 ```
 
+In case mode the harness first runs `<binary> prepare <agent> --fullsend-dir <abs
+fullsend_dir> --json [forwarded flags]` **once, before the cases** — but only when at least two
+selected cases actually run concurrently (`--parallelism` /
+`execution.parallelism` greater than 1 and more than one selected case): a
+single case or a sequential run has no concurrent pull to race, so prepare is
+skipped there. Batch mode has a single invocation and does not prepare either.
+The preparation uses the same resolved binary,
+agent, directory and the environment the cases start from (`execution.env`,
+`runner.env` and `before_all` hook `env` outputs), so fullsend resolves and
+warms the image from that starting environment, once instead of once per
+concurrent case.
+
+**Per-case hook env is not part of the prepared context.** Preparation runs
+after `before_all` and before any `before_each`; `before_each`
+hooks run after prepare, so environment values they set or change — in
+particular ones affecting the sandbox image resolution (e.g.
+`FULLSEND_SANDBOX_IMAGE`) or the registry authentication the pull needs —
+reach the cases but not the preparation. Put such shared values in
+`runner.env` / `execution.env` or in a `before_all` hook instead.
+
+**Forwarded `extra_args`.** Of `runner.extra_args`, only the flags that change
+what prepare resolves and that it supports are forwarded to it, after its fixed
+arguments, in their original order and spelling:
+
+| Flag | Forms | Repeatable |
+|---|---|---|
+| `--forge` | `--forge github`, `--forge=github` | no |
+| `--event-file` | `--event-file f.json`, `--event-file=f.json` | no |
+| `--env-file` | `--env-file f.env`, `--env-file=f.env` | yes |
+| `--offline` | `--offline` | no |
+
+Every other argument (for example `--keep-sandbox`) is a run-only option and is
+not passed to prepare. The runs keep all the original `extra_args`. The harness
+resolves nothing itself: a **relative** `--env-file` or `--event-file` path
+reaches prepare unchanged and is resolved against the **harness's working
+directory**, while each run resolves it against its **case workspace** — use
+absolute paths when both must name the same file.
+
+**Progress and outcome.** Under the log prefix the harness prints
+`<prefix> | Preparing: <command>` before the call and, after it,
+`<prefix> | Prepared (Ns)` or `<prefix> | Preparation FAILED (exit N) (Ns)`
+(the duration is the call's).
+
+The harness runs `prepare` with `--json` and reads the result: the
+pretty-printed JSON object fullsend prints on stdout; an exit code of 0
+succeeds whatever that output says. A `fullsend` that does not provide the `prepare`
+subcommand (probed with `prepare --help`) is not a failure: a `WARNING` says
+the cases will pull the sandbox image concurrently, and the run goes on
+(fullsend-ai/fullsend `v0.58.0` or later ships `prepare`).
+
+| `error.kind` | Effect |
+|---|---|
+| `sandbox-preflight` | `WARNING`; the cases run |
+| `sandbox-cleanup` | `WARNING` (names the sandbox left behind, `preflight.sandbox`); the cases run |
+| `configuration`, `openshell-unavailable`, `gateway-unavailable`, `image-unresolvable`, `registry-auth`, `disk-space`, `canceled` | fatal: the run fails before any case starts |
+| any other kind (a newer fullsend's) | fatal |
+
+The two advisory kinds name a problem of the preflight's own throwaway
+sandbox. The upstream preflight makes **a single** sandbox creation attempt and
+waits up to fullsend's `sandbox_timeout_seconds` for it, while every case's own
+`fullsend run` retries sandbox creation, so the harness warns (kind, message
+and hint, not the captured console) and carries on. The harness timeout, a launch error, or a non-zero
+exit without a valid result object are fatal too. A fatal failure leads the
+error with the `error.kind`, message and hint when fullsend gave them,
+then the console note. What fullsend printed on stdout and stderr is captured and
+included in the failure error (the advisory `WARNING` does not carry it), redacted and
+bounded. The values of the credential-named variables of fullsend's
+environment and of the Actions `::add-mask::` declarations in the output are
+masked first, in the whole captured streams as fullsend emitted them (before
+they are split into lines or lose terminal control, so a value with control
+characters or line separators stays masked), and again in their normalised
+form once the terminal control sequences are stripped. Every `::add-mask::`
+declaration is shown with its value replaced, including ones GitHub would not
+register (inside a `::stop-commands::` block) — GitHub's `::stop-commands::`
+can disable `add-mask`, so the harness masks them itself. Each line, and each
+of the JSON error's kind, message and hint, is cut at 2000 characters (so a
+long, actionable hint keeps its tail), and the console note keeps its last
+4000 characters. The preflight runs through the same capture
+and process-group teardown as a run, bounded at 1800 s independently of
+`execution.timeout`, so a hung preparation cannot eat the job.
+
+**Scope.** Uses the `prepare` of a `fullsend` that provides it (see fullsend's
+`prepare` documentation); an older one warns and runs unprepared. A multi-step
+pipeline (`execution.steps`) is prepared like any other concurrent run, **unless
+every step declares its own `runner`**: a step without one inherits the top-level
+runner and needs its image warmed, so only a pipeline whose steps all override
+the runner never runs the top-level fullsend and skips preparation. Batch mode
+and other runner types never prepare.
+
 The process environment carries `FULLSEND_TASK="/<skill> <args>"`,
 `AGENT_EVAL_SUBAGENT_MODEL` (only when a subagent model is set; the agent definition
 must reference it, or the runner warns), and every `execution.env`, `runner.env` and
@@ -390,7 +479,8 @@ is not read. All iterations' streams and subagent transcripts are mapped. fullse
 aborts before the pre-script when a `${VAR}` the agent's harness references is unset
 on the host, so that harness may only reference these variables or ones from the
 caller's environment. Requires fullsend ≥ 0.48, a running OpenShell gateway with
-podman, and the agent's own credentials on the host. Keep the fullsend harness's
+podman, and the agent's own credentials on the host; preparation needs ≥ 0.58.0, an older
+binary prints a WARNING and skips it. Keep the fullsend harness's
 `timeout_minutes` below `execution.timeout`. `max_budget_usd` is a hint only, because
 the fullsend harness enforces its own budget. See the
 [runners concept](../../concepts/runners.md#fullsend) for the result mapping.

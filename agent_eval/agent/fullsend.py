@@ -115,7 +115,16 @@ PROVENANCE_KEYS = (
     "fullsend_agent", "fullsend_version", "openshell_version", "sandbox_image",
     "sandbox_image_source", "sandbox_arch", "agent_harness_commit",
 )
+
+
 _PROBE_TIMEOUT_S = 15
+_MAX_PREPARE_OUTPUT_CHARS = 4000
+# One line of a preparation diagnostic (and each part of its JSON error):
+# longer than a live-stream line, so an actionable error keeps its tail.
+_MAX_PREPARE_LINE_CHARS = 2000
+# Bound for `fullsend prepare`, independent of execution.timeout (a case
+# may allow four hours): a hung preflight must not eat the job.
+_PREPARE_TIMEOUT_S = 1800
 _MAX_CONSOLE_SCAN_CHARS = 2_000_000
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # fullsend's console line naming the sandbox image it resolved, e.g.
@@ -345,6 +354,150 @@ _CONTROL_RE = re.compile(
 _DETAIL_INDENT = " " * 4
 
 
+class FullsendPrepareError(RuntimeError):
+    """``fullsend prepare`` failed (or could not run) before any case."""
+
+
+# ``error.kind`` values of ``fullsend prepare --json`` that name a problem of
+# the one-attempt preflight sandbox itself. Every case's own ``fullsend run``
+# retries sandbox creation, so these must not abort the eval. Any other kind
+# (configuration, openshell-unavailable, gateway-unavailable,
+# image-unresolvable, registry-auth, disk-space, canceled — or one a newer
+# fullsend adds) fails the run before any case starts.
+_PREPARE_TOLERATED_KINDS = frozenset({"sandbox-preflight", "sandbox-cleanup"})
+
+
+def _parse_prepare_json(stdout: str):
+    """``(info, rest)``: the JSON object ``fullsend prepare --json`` prints at
+    the end of stdout and the stdout before it; ``(None, stdout)`` when there
+    is no such object. fullsend pretty-prints the object over several lines
+    (two-space indent), so it is the text from the last line that starts with
+    ``{`` at column 0 to the end of stdout (a compact one-line object parses
+    the same way); only a JSON object is accepted. Lines are split at ``\\n``
+    only, so ``rest`` is an exact prefix of the raw stdout: no other line
+    separator is rewritten before the diagnostics are redacted."""
+    text = stdout or ""
+    start = text.rfind("\n{") + 1 if "\n{" in text else (
+        0 if text.startswith("{") else -1)
+    if start < 0:
+        return None, text
+    try:
+        info = json.loads(text[start:])
+    except (ValueError, RecursionError):
+        return None, text
+    if not isinstance(info, dict):
+        return None, text
+    return info, text[:max(start - 1, 0)]
+
+
+def _prepare_json_field(info: dict, *path) -> str:
+    """A string field of the prepare JSON (``""`` when absent or not a string)."""
+    value = info
+    for key in path:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _prepare_error_summary(info: dict, masks, *, sandbox: bool = False) -> str:
+    """The kind, message and hint of a prepare JSON ``error`` (plus the
+    sandbox a failed cleanup left behind) as printable, redacted text.
+    ``masks`` are the values of :func:`_prepare_masks`: each part is masked
+    with them as emitted, before its terminal control is dropped, and with
+    their normalised forms after; each part is bounded by
+    :data:`_MAX_PREPARE_LINE_CHARS`."""
+    parts = [_prepare_json_field(info, "error", "kind"),
+             _prepare_json_field(info, "error", "message"),
+             _prepare_json_field(info, "error", "hint")]
+    if sandbox:
+        left = _prepare_json_field(info, "preflight", "sandbox")
+        if left:
+            parts.append(f"sandbox left behind: {left}")
+    secrets = _normalised_masks(masks)
+    return "; ".join(
+        _present(_CONTROL_RE.sub("", redact_actions_masks(part, masks)).strip(),
+                 secrets, max_chars=_MAX_PREPARE_LINE_CHARS)
+        for part in parts if part)
+
+
+def _prepare_masks(stdout: str, stderr: str, env: dict) -> tuple:
+    """The values to mask in preparation diagnostics, as fullsend emitted
+    them, longest first: the Actions ``::add-mask::`` values declared in
+    either original stream and the values of the credential-named
+    environment variables."""
+    return tuple(sorted(
+        set(_secret_values(env))
+        | set(actions_mask_values_across_streams(stdout or "", stderr or "")),
+        key=lambda value: (-len(value), value)))
+
+
+def _normalised_masks(masks) -> tuple:
+    """``masks`` and their forms once the terminal control and line
+    separators :data:`_CONTROL_RE` drops are gone (a value masked as emitted
+    may be printed without them), longest first."""
+    values = set(masks)
+    for value in masks:
+        plain = _CONTROL_RE.sub("", value).strip()
+        if len(plain) >= _MIN_MASKED_VALUE_CHARS:
+            values.add(plain)
+    return tuple(sorted(values, key=lambda value: (-len(value), value)))
+
+
+# ``runner.extra_args`` flags that change what ``fullsend prepare`` resolves
+# (the forge, the event and environment files, offline mode) and that it
+# accepts. Every other extra_arg is a run-only option.
+_PREPARE_VALUE_FLAGS = frozenset({"--forge", "--event-file", "--env-file"})
+_PREPARE_BOOL_FLAGS = frozenset({"--offline"})
+
+
+def _prepare_extra_args(extra_args) -> list:
+    """The ``runner.extra_args`` ``fullsend prepare`` understands, in their
+    original order and spelling: ``--forge``, ``--event-file``, ``--env-file``
+    (repeatable), each as ``--flag value`` or ``--flag=value``, and
+    ``--offline``. Anything else is left out."""
+    forwarded = []
+    args = list(extra_args or ())
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        name = arg.split("=", 1)[0]
+        if name in _PREPARE_BOOL_FLAGS:
+            forwarded.append(arg)
+        elif name in _PREPARE_VALUE_FLAGS:
+            forwarded.append(arg)
+            if arg == name and index + 1 < len(args):
+                index += 1
+                forwarded.append(args[index])
+        index += 1
+    return forwarded
+
+
+def _prepare_console_note(stdout: str, stderr: str, env: dict) -> str:
+    """Redact captured preparation output before including it in an error.
+
+    An outer workflow ``::stop-commands::`` can prevent GitHub from registering
+    Fullsend's masks, so collect valid declarations locally. The collector still
+    honours stop/resume blocks inside Fullsend's output: declarations inside
+    those blocks are not masks, matching GitHub, but every declaration is
+    rewritten to ``::add-mask::***`` so no payload is printed. The masks and
+    the credential-named environment values are applied to the whole original
+    streams, before they are split into lines or lose their terminal control,
+    and their normalised forms again per line. Each line is bounded by
+    :data:`_MAX_PREPARE_LINE_CHARS` and the result by
+    :data:`_MAX_PREPARE_OUTPUT_CHARS`.
+    """
+    masks = _prepare_masks(stdout, stderr, env)
+    secrets = _normalised_masks(masks)
+    console = "\n".join(
+        _present(_CONTROL_RE.sub("", line).rstrip(), secrets,
+                 max_chars=_MAX_PREPARE_LINE_CHARS)
+        for text in (stdout, stderr)
+        for line in redact_actions_masks(text or "", masks).splitlines()
+        if line.strip())
+    if not console:
+        return ""
+    return ":\n" + console[-_MAX_PREPARE_OUTPUT_CHARS:]
+
+
 class FullsendRunner(EvalRunner):
     """Runs a skill by invoking ``fullsend run <agent>`` on the workspace."""
 
@@ -551,6 +704,136 @@ class FullsendRunner(EvalRunner):
             # steps, which still need the harness hooks, env and directory
             # grants.
             _restore_settings(workspace, original_settings)
+
+    def prepare(self, extra_env: Optional[dict] = None,
+                timeout_s: Optional[float] = None) -> None:
+        """Run ``fullsend prepare <agent>`` once, before the cases (#348).
+
+        The same resolved binary, agent, ``--fullsend-dir`` and environment
+        the cases start from — the image can depend on ``execution.env`` /
+        ``runner.env`` (``FULLSEND_SANDBOX_IMAGE``) and ``before_all`` hook
+        ``env`` outputs — so fullsend resolves the image from that starting
+        environment and pulls it once instead of once per concurrent case.
+        ``before_each`` hook env is *not* part of it (prepare has already
+        run by the time per-case hooks execute): environment values that
+        affect the image resolution or the registry authentication the pull
+        needs belong in ``runner.env`` / ``execution.env`` or a
+        ``before_all`` hook, not per case. Of ``runner.extra_args`` only
+        the flags prepare supports are forwarded (:func:`_prepare_extra_args`:
+        ``--forge``, ``--event-file``, repeatable ``--env-file`` and
+        ``--offline``); the runs keep all of them. Relative file paths are
+        passed unchanged: prepare resolves them against the harness's
+        working directory, a run against its case workspace.
+
+        With a log prefix the call is announced and its outcome reported
+        the way a run is (``Preparing: <cmd>``, then ``Prepared (Ns)`` or
+        ``Preparation FAILED (exit N) (Ns)``).
+
+        Everything else is :meth:`_run`, the run path's own machinery: the
+        same console capture (live, credential-masked forwarding under the
+        log prefix), the same process-group teardown on timeout or
+        interrupt, and a bounded wait independent of ``execution.timeout``
+        (:data:`_PREPARE_TIMEOUT_S`), so a hung preflight cannot eat the
+        job.
+
+        A fullsend without a ``prepare`` subcommand (probed with
+        ``prepare --help``) is not a failure: a WARNING is printed and the
+        cases run unprepared. ``prepare --json`` is run, and a failure whose
+        ``error.kind`` is ``sandbox-preflight`` or ``sandbox-cleanup`` (the
+        preflight makes one sandbox attempt where every case's run retries)
+        is a WARNING too. Any other failure (another ``error.kind``, a
+        non-zero exit without that JSON, timeout, launch error) raises
+        :class:`FullsendPrepareError`; the caller fails the run before any
+        case starts rather than letting every case hit the same broken
+        environment.
+        """
+        env = os.environ.copy()
+        env.update(self._env_entries("", extra_env))
+        # Popped from env, not just the entries: a FULLSEND_TASK inherited
+        # from the caller names some other run's task, and prepare runs no
+        # agent. (Each case's own task overwrites it on the run path.)
+        env.pop("FULLSEND_TASK", None)
+        env.pop(_SENTINEL, None)
+        ensure_harness_root(env)
+        if not self._has_prepare(env):
+            # A fullsend that predates the subcommand is not a failed
+            # preparation: the cases still run, each pulling the image itself.
+            with _print_lock:
+                print(f"  WARNING: {self._binary} has no 'prepare' "
+                      "subcommand, so the sandbox image is not prepared "
+                      "before the cases and they will pull it "
+                      "concurrently; fullsend-ai/fullsend v0.58.0 or later "
+                      "ships 'prepare'", flush=True)
+            return
+        cmd = [self._binary, "prepare", self._agent,
+               "--fullsend-dir", self._fullsend_dir, "--json",
+               *_prepare_extra_args(self._extra_args)]
+        if self._log_prefix:
+            with _print_lock:
+                print(f"  {self._log_prefix} | Preparing: {' '.join(cmd)[:120]}",
+                      flush=True)
+        # cwd is the harness's: a relative --env-file / --event-file resolves
+        # against it. _run supplies the run's capture, masking and
+        # process-group teardown unchanged.
+        returncode, console_out, console_err, duration, note = self._run(
+            cmd, Path.cwd(), env,
+            _PREPARE_TIMEOUT_S if timeout_s is None else timeout_s)
+        if self._log_prefix:
+            status = ("Prepared" if returncode == 0
+                      else f"Preparation FAILED (exit {returncode})")
+            with _print_lock:
+                print(f"  {self._log_prefix} | {status} ({duration:.0f}s)",
+                      flush=True)
+        if returncode == 0:
+            return
+        # --json prints one pretty-printed object at the end of stdout, on
+        # failure too.
+        # The harness timeout and a launch error (return code -1, a note)
+        # carry none and fail as before.
+        info, rest = (_parse_prepare_json(console_out)
+                      if returncode > 0 else (None, console_out))
+        masks = _prepare_masks(console_out, console_err, env)
+        kind = _prepare_json_field(info, "error", "kind") if info else ""
+        if kind in _PREPARE_TOLERATED_KINDS:
+            # The preflight makes one sandbox attempt; every case's run
+            # retries it, so a transient failure must not abort the eval.
+            summary = _prepare_error_summary(
+                info, masks, sandbox=(kind == "sandbox-cleanup"))
+            with _print_lock:
+                print(f"  WARNING: fullsend prepare failed ({summary}); "
+                      "continuing, each case's run retries sandbox creation",
+                      flush=True)
+            return
+        # The captured console — not only the live stream, which drops
+        # arbitrary error lines and may not even be on (no log prefix) —
+        # reaches the error, redacted and bounded by
+        # _prepare_console_note (GitHub's ::stop-commands:: can disable
+        # add-mask, so the harness masks for itself).
+        head = (_prepare_error_summary(info, masks)
+                if info and kind else "")
+        raise FullsendPrepareError(
+            (f"{head}\n" if head else "")
+            + "fullsend prepare failed"
+            + (f"\n{note}" if note else "")
+            # The parsed object is dropped from the console only when its
+            # head carries it; one without a usable error.kind stays in.
+            + _prepare_console_note(rest if head else console_out,
+                                    console_err, env))
+
+    def _has_prepare(self, env: dict) -> bool:
+        """Whether the binary has a ``prepare`` subcommand. Cobra answers
+        ``--help`` before any PreRun hook, so ``prepare --help`` exits 0
+        exactly when it exists. A probe that cannot run (launch error,
+        timeout) says nothing about the binary's age: assume it has one and
+        let the real call report the problem."""
+        try:
+            proc = subprocess.run(
+                [self._binary, "prepare", "--help"], capture_output=True,
+                stdin=subprocess.DEVNULL, timeout=_PROBE_TIMEOUT_S, env=env,
+                check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return True
+        return proc.returncode == 0
 
     def _launch(self, target, args, workspace, output_dir, model, timeout_s,
                 extra_env) -> RunResult:
@@ -1098,12 +1381,13 @@ def _neutralise_commands(text: str) -> str:
     return _ENCODED_NEWLINE_RE.sub(" ", _WORKFLOW_COMMAND_RE.sub(": ", text))
 
 
-def _present(text: str, secrets=()) -> str:
+def _present(text: str, secrets=(), max_chars: int = _MAX_STREAM_LINE_CHARS) -> str:
     """A console line as forwarded. A ``⚙`` line is rendered without its raw
     argument first (:func:`_render_tool_call`); ``secrets`` (the values of
     the credential-named environment variables and of the Actions
     ``::add-mask::`` declarations, merged and sorted longest first) are
-    masked wherever they appear; the line is cut at :data:`_MAX_STREAM_LINE_CHARS`
+    masked wherever they appear; the line is cut at ``max_chars``
+    (:data:`_MAX_STREAM_LINE_CHARS` for the live stream)
     and then, cut, redacted (:func:`_redact`) — in that order, so the
     redaction's cost is bounded by the cut, as a ``Bash`` program name read
     from the cut command is. The cut cannot expose anything:
@@ -1114,12 +1398,12 @@ def _present(text: str, secrets=()) -> str:
         text = _render_tool_call(text)
     for value in secrets:
         text = text.replace(value, "***")
-    cut = len(text) > _MAX_STREAM_LINE_CHARS
+    cut = len(text) > max_chars
     if cut:
-        text = text[:_MAX_STREAM_LINE_CHARS - 1]
+        text = text[:max_chars - 1]
     text = _neutralise_commands(_redact(text, cut=cut))
-    if cut or len(text) > _MAX_STREAM_LINE_CHARS:
-        text = text[:_MAX_STREAM_LINE_CHARS - 1] + "…"
+    if cut or len(text) > max_chars:
+        text = text[:max_chars - 1] + "…"
     return text
 
 

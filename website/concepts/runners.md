@@ -403,6 +403,18 @@ runner:
 
 **Prerequisites.** fullsend ≥ 0.48, a running OpenShell gateway with podman, and the
 agent's own credentials on the host (for rfe-creator: a Vertex service-account key).
+Preparation (below) needs ≥ 0.58.0; an older binary prints a WARNING and skips it.
+
+When at least two selected cases run concurrently, the harness first runs
+`fullsend prepare <agent>` once, so the sandbox image is resolved and pulled once instead of
+once per case. This covers multi-step pipelines too, unless every step declares its own
+runner (a step without one inherits this runner and needs its image). A failed preparation
+stops the run before any case starts, except a single-attempt sandbox preflight failure, which
+only warns. Preparation runs after `before_all` and before `before_each`, so values that
+select the image or authenticate the pull must come from shared env (`runner.env`,
+`execution.env` or a `before_all` hook). See
+[`runner`](../reference/config/runner.md#agent-fullsend_dir-binary-extra_args-term_grace_s)
+for the forwarded flags, the error kinds and the diagnostic output.
 
 Per case (or once per batch) the runner:
 

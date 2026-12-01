@@ -12,6 +12,7 @@ repository by the project's post-script.
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -27,7 +28,9 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from agent_eval.agent import RUNNERS
 from agent_eval.agent import fullsend as fullsend_mod
 from agent_eval.agent.base import EvalRunner
-from agent_eval.agent.fullsend import FullsendRunner, materialize_symlinks
+from agent_eval.agent.fullsend import (
+    FullsendPrepareError, FullsendRunner, materialize_symlinks,
+)
 from agent_eval.config import EvalConfig
 
 SCRIPTS = Path(__file__).parent.parent / "skills" / "eval-run" / "scripts"
@@ -38,6 +41,21 @@ FAKE_FULLSEND = textwrap.dedent('''\
 
     argv = sys.argv[1:]
 
+    # Every invocation, probes (`--version`, `prepare --help`) included,
+    # appends to the calls log when asked; tests count actual prepares and
+    # runs with the helpers below, which leave the probes out.
+    calls = os.environ.get("FAKE_FULLSEND_CALLS")
+    if calls:
+        with open(calls, "a") as fh:
+            fh.write(json.dumps({
+                "argv": argv,
+                "cwd": os.getcwd(),
+                "env_task": os.environ.get("FULLSEND_TASK"),
+                "env": {k: v for k, v in os.environ.items()
+                        if k in ("EVAL_FLAG", "FULLSEND_SANDBOX_IMAGE",
+                                 "GITHUB_ACTIONS", "BEFORE_ALL_VAR")},
+            }) + "\\n")
+
     # Like the real CLI: no `version` subcommand (unknown-command error, exit
     # 1); the version is only available as `--version`.
     if argv == ["version"]:
@@ -45,6 +63,88 @@ FAKE_FULLSEND = textwrap.dedent('''\
         sys.exit(1)
     if argv == ["--version"]:
         print("fullsend version 0.49.0")
+        sys.exit(0)
+
+    # `prepare --help`, the harness's capability probe: exits 0 exactly when
+    # the subcommand exists (cobra answers --help before any PreRun hook).
+    # FAKE_FULLSEND_NO_PREPARE makes the fake an old binary: both the probe
+    # and a real `prepare` fail as an unknown command.
+    if argv and argv[0] == "prepare" and os.environ.get("FAKE_FULLSEND_NO_PREPARE"):
+        print('Error: unknown command "prepare" for "fullsend"',
+              file=sys.stderr)
+        sys.exit(1)
+    if argv == ["prepare", "--help"]:
+        if os.environ.get("FAKE_FULLSEND_PROBE_HANG"):
+            # A probe that never answers: the harness's probe timeout must
+            # fall through to the real call.
+            time.sleep(60)
+        print("Usage: fullsend prepare <agent>")
+        sys.exit(0)
+
+    if argv and argv[0] == "prepare":
+        # fullsend prepare: resolves and warms the sandbox image; it takes no
+        # target repo or output dir. The call was recorded above.
+        if os.environ.get("FAKE_FULLSEND_PREPARE_HANG"):
+            # An in-flight image pull: a child of the leader, plus the
+            # leader hanging, so a timeout must stop the whole group.
+            import subprocess
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"])
+            Path(os.environ["FAKE_FULLSEND_CHILD_PID"]).write_text(
+                str(child.pid))
+            time.sleep(60)
+        # Raw text for stdout (before the JSON result line) and a bare echo
+        # of an environment variable's value on stderr, as a registry client
+        # printing the credential it pulls with would.
+        if os.environ.get("FAKE_FULLSEND_PREPARE_OUT_TEXT"):
+            print(os.environ["FAKE_FULLSEND_PREPARE_OUT_TEXT"])
+        echo = os.environ.get("FAKE_FULLSEND_PREPARE_ECHO_ENV")
+        if echo:
+            print("pulling with " + os.environ.get(echo, ""), file=sys.stderr)
+        if os.environ.get("FAKE_FULLSEND_PREPARE_JSON"):
+            # prepare --json: progress on stderr, one JSON object at the end
+            # of stdout (also on failure), exit non-zero on failure. Like the
+            # real CLI it is pretty-printed (json.Encoder, two-space indent);
+            # FAKE_FULLSEND_PREPARE_COMPACT=1 prints it on one line.
+            print("progress: resolving image", file=sys.stderr)
+            if os.environ.get("FAKE_FULLSEND_PREPARE_ERR_TEXT"):
+                print(os.environ["FAKE_FULLSEND_PREPARE_ERR_TEXT"],
+                      file=sys.stderr)
+            payload = json.loads(os.environ["FAKE_FULLSEND_PREPARE_JSON"])
+            _indent = (None if os.environ.get("FAKE_FULLSEND_PREPARE_COMPACT")
+                       else 2)
+            print("not json noise")
+            print(json.dumps(payload, indent=_indent))
+            sys.exit(0 if payload.get("ok") else 1)
+        if os.environ.get("FAKE_FULLSEND_PREPARE_FAIL"):
+            # Like the real CLI on failure: may echo a credential from its
+            # environment, declare an Actions mask value on stdout that also
+            # appears on stderr, and print arbitrary diagnostics the live
+            # console filter would drop. With --json (the harness always
+            # passes it) progress stays on stderr and the end of stdout
+            # is the result object; FAIL=nojson leaves it out, as a crash
+            # before the result would.
+            print("::add-mask::" + os.environ.get("FAKE_FULLSEND_MASK", ""))
+            print("config: token=" + os.environ.get("PREPARE_SECRET_TOKEN", ""),
+                  file=sys.stderr)
+            print("progress " + os.environ.get("FAKE_FULLSEND_MASK", ""),
+                  file=sys.stderr)
+            if os.environ.get("FAKE_FULLSEND_PREPARE_ERR_TEXT"):
+                print(os.environ["FAKE_FULLSEND_PREPARE_ERR_TEXT"],
+                      file=sys.stderr)
+            if "--json" in argv and os.environ["FAKE_FULLSEND_PREPARE_FAIL"] != "nojson":
+                print(json.dumps({
+                    "ok": False,
+                    "error": {
+                        "kind": os.environ.get(
+                            "FAKE_FULLSEND_PREPARE_KIND", "image-unresolvable"),
+                        "message": "prepare failed (fake)",
+                        "hint": os.environ.get("FAKE_FULLSEND_PREPARE_HINT", ""),
+                    },
+                    "preflight": {"sandbox": "left-behind-sbx"},
+                }, indent=2))
+            sys.exit(1)
+        print("✓ image ready (fake)")
         sys.exit(0)
 
     def flag(name):
@@ -205,7 +305,14 @@ def fake_fullsend(fake_bin, tmp_path, monkeypatch):
                 "FAKE_FULLSEND_ITERATIONS",
                 "FAKE_FULLSEND_NO_IMAGE", "FAKE_FULLSEND_IMAGE",
                 "FAKE_FULLSEND_CONSOLE", "FAKE_FULLSEND_CONSOLE_ERR",
-                "FAKE_FULLSEND_RESULT_TEXT", "FAKE_FULLSEND_SECRET"):
+                "FAKE_FULLSEND_RESULT_TEXT", "FAKE_FULLSEND_SECRET",
+                "FAKE_FULLSEND_CALLS", "FAKE_FULLSEND_PREPARE_FAIL",
+                "FAKE_FULLSEND_PREPARE_HANG", "FAKE_FULLSEND_CHILD_PID",
+                "FAKE_FULLSEND_PREPARE_ERR_TEXT", "FAKE_FULLSEND_MASK",
+                "FAKE_FULLSEND_NO_PREPARE", "FAKE_FULLSEND_PREPARE_JSON",
+                "FAKE_FULLSEND_PREPARE_KIND", "FAKE_FULLSEND_PREPARE_HINT",
+                "FAKE_FULLSEND_PREPARE_OUT_TEXT",
+                "FAKE_FULLSEND_PREPARE_ECHO_ENV"):
         monkeypatch.delenv(var, raising=False)
     return record
 
@@ -1673,6 +1780,726 @@ def test_execute_py_case_end_to_end_masks_actions_values(tmp_path, fake_bin):
         text = transcript.read_text()
         assert secret not in text
         assert "text\": \"***\"" in text
+
+
+# ── fullsend prepare (issue #348) ─────────────────────────────────────
+
+def _fullsend_case_project(tmp_path):
+    """Two-case fullsend eval: workspace.py + execute.py run end to end."""
+    project = tmp_path / "project"
+    for case_id in ("case-001", "case-002"):
+        (project / "cases" / case_id).mkdir(parents=True)
+        (project / "cases" / case_id / "input.yaml").write_text(
+            yaml.dump({"prompt": f"idea from {case_id}"}))
+    (project / ".claude" / "skills" / "rfe.speedrun").mkdir(parents=True)
+    (project / ".claude" / "skills" / "rfe.speedrun" / "SKILL.md").write_text("# s")
+    (project / ".fullsend").mkdir()
+    (project / ".fullsend" / "config.yaml").write_text("agents: []\n")
+    (project / "eval.yaml").write_text(yaml.dump({
+        "name": "fullsend-case-prepare",
+        "execution": {"mode": "case", "skill": "rfe.speedrun",
+                      "arguments": "{{ input.prompt }}",
+                      "env": {"EVAL_FLAG": "on"}},
+        "runner": {"type": "fullsend", "agent": "rfe-creator-eval"},
+        "models": {"skill": "opus"},
+        "dataset": {"path": "cases", "schema": "Each case has a prompt"},
+    }))
+    return project
+
+
+def _prepare_env(fake_bin, tmp_path, **extra):
+    record = tmp_path / "record.json"
+    calls = tmp_path / "calls.jsonl"
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("_AGENT_EVAL_BOOTSTRAP_DONE", "FAKE_FULLSEND_EXIT",
+                        "FAKE_FULLSEND_SLEEP", "FAKE_FULLSEND_PREPARE_FAIL",
+                        "FAKE_FULLSEND_PREPARE_HANG",
+                        "FAKE_FULLSEND_CHILD_PID", "FAKE_FULLSEND_PREPARE_ERR_TEXT",
+                        "FAKE_FULLSEND_MASK", "FAKE_FULLSEND_NO_PREPARE",
+                        "FAKE_FULLSEND_PREPARE_JSON",
+                        "FAKE_FULLSEND_PREPARE_KIND",
+                        "FAKE_FULLSEND_PREPARE_HINT",
+                        "FAKE_FULLSEND_PREPARE_OUT_TEXT",
+                        "FAKE_FULLSEND_PREPARE_ECHO_ENV")}
+    env.update({
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        "AGENT_EVAL_RUNS_DIR": str(tmp_path / "runs"),
+        "FAKE_FULLSEND_RECORD": str(record),
+        "FAKE_FULLSEND_CALLS": str(calls),
+    })
+    env.update(extra)
+    return env, record, calls
+
+
+def _run_execute(project, env, run_id="r1", parallelism=None):
+    ws_result = _run_script("workspace.py", ["--config", "eval.yaml",
+                                             "--run-id", run_id],
+                            cwd=project, env=env)
+    assert ws_result.returncode == 0, ws_result.stderr
+    workspace = next(Path(line.split(":", 1)[1].strip())
+                     for line in ws_result.stdout.splitlines()
+                     if line.startswith("WORKSPACE:"))
+    output_dir = Path(env["AGENT_EVAL_RUNS_DIR"]) / "fullsend-case-prepare" / run_id
+    output_dir.mkdir(parents=True)
+    exec_args = [
+        "--workspace", str(workspace), "--model", "opus",
+        "--output", str(output_dir), "--config", str(project / "eval.yaml"),
+        "--run-id", run_id,
+    ]
+    if parallelism:
+        exec_args += ["--parallelism", str(parallelism)]
+    exec_result = _run_script("execute.py", exec_args, cwd=project, env=env)
+    return exec_result, output_dir, workspace
+
+
+def _read_calls(calls):
+    return [json.loads(line) for line in calls.read_text().splitlines()]
+
+
+def _actual_calls(entries):
+    """The prepare and run invocations among the logged calls: the fake logs
+    every invocation, capability and version probes (``prepare --help``,
+    ``--version``) included, and those are not preparations or runs."""
+    return [e for e in entries
+            if e["argv"][0] in ("prepare", "run") and "--help" not in e["argv"]]
+
+
+def _prepare_calls(entries):
+    return [e for e in _actual_calls(entries) if e["argv"][0] == "prepare"]
+
+
+@pytest.mark.parametrize("source", ["cli-flag", "execution-config"])
+def test_prepare_runs_once_before_every_case(tmp_path, fake_bin, source):
+    """Case mode prepares the fullsend environment exactly once, before any
+    case, when at least two selected cases run concurrently — with the same
+    binary, dir and starting env the runs use (#348). The concurrency comes
+    from either ``--parallelism 2`` or ``execution.parallelism: 2`` with no
+    CLI flag."""
+    project = _fullsend_case_project(tmp_path)
+    if source == "execution-config":
+        eval_yaml = project / "eval.yaml"
+        config = yaml.safe_load(eval_yaml.read_text())
+        config["execution"]["parallelism"] = 2
+        eval_yaml.write_text(yaml.dump(config))
+    env, record, calls = _prepare_env(fake_bin, tmp_path,
+                                      FAKE_FULLSEND_ARTIFACTS="1")
+    exec_result, output_dir, workspace = _run_execute(
+        project, env, parallelism=2 if source == "cli-flag" else None)
+    assert exec_result.returncode == 0, exec_result.stderr
+    assert "parallelism=2" in exec_result.stderr
+
+    entries = _actual_calls(_read_calls(calls))
+    prepares = _prepare_calls(entries)
+    runs = [e for e in entries if e["argv"][0] == "run"]
+    assert len(prepares) == 1
+    assert len(runs) == 2
+    assert entries[0]["argv"][0] == "prepare"  # before every case
+    # The preparation is announced and its outcome and duration reported
+    # under the log prefix, like a run.
+    lines = exec_result.stdout.splitlines()
+    assert any(line.startswith("  eval | Preparing: ") and " prepare " in line
+               for line in lines)
+    assert any(re.fullmatch(r"  eval \| Prepared \(\d+s\)", line)
+               for line in lines)
+    assert lines.index(next(line for line in lines if "| Prepared (" in line)) \
+        < lines.index(next(line for line in lines if "| Running: " in line))
+    argv = prepares[0]["argv"]
+    assert argv[1] == "rfe-creator-eval"
+    assert argv[2:] == ["--fullsend-dir", str((project / ".fullsend").resolve()),
+                        "--json"]
+    # Same environment as run: execution.env reaches prepare; no task is set
+    # (prepare runs no agent), while each run carries its FULLSEND_TASK.
+    assert prepares[0]["env"]["EVAL_FLAG"] == "on"
+    assert prepares[0]["env_task"] is None
+    assert runs[0]["env_task"].startswith("/rfe.speedrun")
+    for case_id in ("case-001", "case-002"):
+        assert (output_dir / "cases" / case_id / "run_result.json").is_file()
+
+
+def test_prepare_skipped_for_a_single_selected_case(tmp_path, fake_bin):
+    """One selected case has no concurrent cold-pull race, however high the
+    requested parallelism: prepare is skipped and the case just runs
+    (#348)."""
+    project = _fullsend_case_project(tmp_path)
+    import shutil
+    shutil.rmtree(project / "cases" / "case-002")
+    env, record, calls = _prepare_env(fake_bin, tmp_path,
+                                      FAKE_FULLSEND_ARTIFACTS="1")
+    exec_result, output_dir, workspace = _run_execute(project, env,
+                                                      parallelism=15)
+    assert exec_result.returncode == 0, exec_result.stderr
+    entries = _actual_calls(_read_calls(calls))
+    assert [e["argv"][0] for e in entries] == ["run"]  # no prepare
+    assert (output_dir / "cases" / "case-001" / "run_result.json").is_file()
+
+
+def test_prepare_skipped_for_sequential_cases(tmp_path, fake_bin):
+    """A sequential run (parallelism 1) has no concurrent cold-pull race
+    either: prepare is skipped and every case just runs (#348)."""
+    project = _fullsend_case_project(tmp_path)
+    env, record, calls = _prepare_env(fake_bin, tmp_path,
+                                      FAKE_FULLSEND_ARTIFACTS="1")
+    exec_result, output_dir, workspace = _run_execute(project, env)
+    assert exec_result.returncode == 0, exec_result.stderr
+    entries = _actual_calls(_read_calls(calls))
+    assert [e["argv"][0] for e in entries] == ["run", "run"]  # no prepare
+    for case_id in ("case-001", "case-002"):
+        assert (output_dir / "cases" / case_id / "run_result.json").is_file()
+
+
+def test_before_all_env_reaches_prepare_and_cases(tmp_path, fake_bin):
+    """A before_all hook's env output reaches the fullsend prepare (which
+    runs after the suite-level hook outputs) and every case run (#348)."""
+    project = _fullsend_case_project(tmp_path)
+    cfg = yaml.safe_load((project / "eval.yaml").read_text())
+    cfg["hooks"] = {"before_all": [{
+        "command": ("cat > \"$AGENT_EVAL_HOOK_OUTPUT\" <<'HOOKEOF'\n"
+                    "env:\n"
+                    "  BEFORE_ALL_VAR: from_before_all\n"
+                    "HOOKEOF\n"),
+        "description": "Suite env output",
+    }]}
+    (project / "eval.yaml").write_text(yaml.dump(cfg))
+    env, record, calls = _prepare_env(fake_bin, tmp_path,
+                                      FAKE_FULLSEND_ARTIFACTS="1")
+    exec_result, output_dir, workspace = _run_execute(project, env, parallelism=2)
+    assert exec_result.returncode == 0, exec_result.stderr
+    entries = _actual_calls(_read_calls(calls))
+    prepares = _prepare_calls(entries)
+    runs = [e for e in entries if e["argv"][0] == "run"]
+    assert len(prepares) == 1
+    assert len(runs) == 2
+    # The suite hook's env reached the preparation and every case.
+    assert prepares[0]["env"]["BEFORE_ALL_VAR"] == "from_before_all"
+    assert all(r["env"]["BEFORE_ALL_VAR"] == "from_before_all" for r in runs)
+
+
+def test_before_all_registry_password_is_masked_in_a_failed_preparation(
+        tmp_path, fake_bin):
+    """A credential-named variable a before_all hook outputs reaches prepare,
+    and a registry client echoing its value bare (no key naming it) has it
+    masked in the error the run prints."""
+    password = "registry-pass-9f8e7d6c"
+    project = _fullsend_case_project(tmp_path)
+    cfg = yaml.safe_load((project / "eval.yaml").read_text())
+    cfg["hooks"] = {"before_all": [{
+        "command": ("cat > \"$AGENT_EVAL_HOOK_OUTPUT\" <<'HOOKEOF'\n"
+                    "env:\n"
+                    f"  REGISTRY_PASSWORD: {password}\n"
+                    "HOOKEOF\n"),
+        "description": "Suite env output",
+    }]}
+    (project / "eval.yaml").write_text(yaml.dump(cfg))
+    env, _record, calls = _prepare_env(
+        fake_bin, tmp_path, FAKE_FULLSEND_PREPARE_FAIL="1",
+        FAKE_FULLSEND_PREPARE_KIND="registry-auth",
+        FAKE_FULLSEND_PREPARE_ECHO_ENV="REGISTRY_PASSWORD")
+    exec_result, _output_dir, _workspace = _run_execute(
+        project, env, parallelism=2)
+    assert exec_result.returncode == 1
+    assert "pulling with ***" in exec_result.stderr
+    assert password not in exec_result.stdout
+    assert password not in exec_result.stderr
+    assert [e["argv"][0] for e in _actual_calls(_read_calls(calls))] == ["prepare"]
+
+
+def test_prepare_does_not_inherit_fullsend_task(tmp_path, fake_bin):
+    """A FULLSEND_TASK inherited by the harness process (some other run's
+    task) must not reach the prepare child — prepare runs no agent — while
+    each case still gets its own task (#348)."""
+    project = _fullsend_case_project(tmp_path)
+    env, record, calls = _prepare_env(fake_bin, tmp_path,
+                                      FAKE_FULLSEND_ARTIFACTS="1",
+                                      FULLSEND_TASK="/stale.skill other-run")
+    exec_result, output_dir, workspace = _run_execute(project, env, parallelism=2)
+    assert exec_result.returncode == 0, exec_result.stderr
+    entries = _actual_calls(_read_calls(calls))
+    prepares = _prepare_calls(entries)
+    runs = [e for e in entries if e["argv"][0] == "run"]
+    assert len(prepares) == 1
+    assert len(runs) == 2
+    # The inherited task never reached the prepare child...
+    assert prepares[0]["env_task"] is None
+    # ...and every case ran its own task, not the inherited one.
+    for run in runs:
+        assert run["env_task"].startswith("/rfe.speedrun")
+
+
+def test_prepare_failure_fails_the_run_before_any_case(tmp_path, fake_bin):
+    """A failed preparation is fatal, visible and redacted: fullsend's
+    captured output — including arbitrary lines the live filter would drop —
+    reaches the error, while a credential it echoed and an Actions mask
+    value declared on stdout but echoed on stderr never do (GitHub's
+    ::stop-commands:: can disable add-mask, so the harness masks for
+    itself). No case ever runs; the suite hooks keep their lifecycle."""
+    project = _fullsend_case_project(tmp_path)
+    cfg = yaml.safe_load((project / "eval.yaml").read_text())
+    cfg["execution"]["env"]["PREPARE_SECRET_TOKEN"] = "opaque-token-abcdef"
+    cfg["hooks"] = {
+        "before_all": [{"command": "touch $AGENT_EVAL_WORKSPACE/before_all.marker",
+                        "description": "suite setup"}],
+        "after_all": [{"command": "touch $AGENT_EVAL_WORKSPACE/after_all.marker",
+                       "description": "suite teardown", "on_failure": "continue"}],
+    }
+    (project / "eval.yaml").write_text(yaml.dump(cfg))
+    env, record, calls = _prepare_env(fake_bin, tmp_path,
+                                      FAKE_FULLSEND_PREPARE_FAIL="1",
+                                      FAKE_FULLSEND_PREPARE_KIND=
+                                      "image-unresolvable",
+                                      FAKE_FULLSEND_PREPARE_HINT=
+                                      "check runner.env FULLSEND_SANDBOX_IMAGE",
+                                      FAKE_FULLSEND_MASK="masked-value-123456",
+                                      FAKE_FULLSEND_PREPARE_ERR_TEXT=
+                                      "widget assembly failed unexpectedly",
+                                      FAKE_FULLSEND_PREPARE_ECHO_ENV=
+                                      "PREPARE_SECRET_TOKEN")
+    exec_result, output_dir, workspace = _run_execute(project, env, parallelism=2)
+    assert exec_result.returncode == 1
+    assert "preparation failed before any case ran" in exec_result.stderr
+    # The parsed kind leads, then message and the short hint intact, then
+    # the console note; an arbitrary line the live filter drops (it is not
+    # in the streamed stdout) survives in the note.
+    assert ("preparation failed before any case ran: image-unresolvable; "
+            "prepare failed (fake); check runner.env FULLSEND_SANDBOX_IMAGE\n"
+            "fullsend prepare failed") in exec_result.stderr
+    assert "widget assembly failed unexpectedly" in exec_result.stderr
+    # The failed preparation's status and duration are reported.
+    assert re.search(r"  eval \| Preparation FAILED \(exit 1\) \(\d+s\)",
+                     exec_result.stdout)
+    assert "widget assembly failed unexpectedly" not in exec_result.stdout
+    # The secret and the mask value appear in neither stream of the output.
+    assert "opaque-token-abcdef" not in exec_result.stdout
+    assert "opaque-token-abcdef" not in exec_result.stderr
+    assert "masked-value-123456" not in exec_result.stdout
+    assert "masked-value-123456" not in exec_result.stderr
+    # The credential echoed bare (no key naming it) is masked in place.
+    assert "pulling with ***" in exec_result.stderr
+    assert [e["argv"][0] for e in _actual_calls(_read_calls(calls))] == ["prepare"]
+    assert not record.exists()  # no case reached the agent
+    assert not (output_dir / "run_result.json").exists()
+    # before_all ran before prepare and after_all still ran after the failure.
+    assert (workspace / "before_all.marker").is_file()
+    assert (workspace / "after_all.marker").is_file()
+
+
+def test_prepare_failure_redacts_without_log_prefix(
+        tmp_path, fake_fullsend, monkeypatch):
+    """Without a log prefix nothing is streamed live at all; the captured
+    console still reaches the error, filtered lines included, with the
+    echoed credential and the cross-stream mask value masked (#348). A mask
+    declaration is never printed with its payload, whether Actions would
+    register it (a short value, which the harness does not mask) or not (one
+    inside a ``::stop-commands::`` block)."""
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_FAIL", "1")
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_ERR_TEXT",
+                       "widget assembly failed unexpectedly")
+    monkeypatch.setenv("FAKE_FULLSEND_MASK", "masked-value-123456")
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_OUT_TEXT", "\n".join((
+        "::add-mask::abc123",
+        "::stop-commands::pause",
+        "::add-mask::opaque-sensitive-value",
+        "::pause::")))
+    monkeypatch.setenv("PREPARE_SECRET_TOKEN", "opaque-token-abcdef")
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_ECHO_ENV", "PREPARE_SECRET_TOKEN")
+    runner = _runner(tmp_path)  # no log_prefix: no live forwarding
+    with pytest.raises(FullsendPrepareError) as excinfo:
+        runner.prepare()
+    message = str(excinfo.value)
+    assert "fullsend prepare failed" in message
+    assert message.startswith("image-unresolvable; prepare failed (fake)\n")
+    assert "widget assembly failed unexpectedly" in message
+    assert "opaque-token-abcdef" not in message
+    assert "masked-value-123456" not in message
+    # The credential echoed bare is masked in place.
+    assert "pulling with ***" in message
+    # Neither declaration payload survives; the declaration is still shown,
+    # neutralised and with the value replaced.
+    assert "abc123" not in message
+    assert "opaque-sensitive-value" not in message
+    assert ": :add-mask: :***" in message
+
+
+_DIAGNOSTIC_TAIL = "set FULLSEND_SANDBOX_IMAGE to an image the runner can reach"
+
+
+def test_prepare_long_stderr_diagnostic_keeps_its_tail(
+        tmp_path, fake_fullsend, monkeypatch):
+    """A diagnostic longer than a live-stream line (200 characters) keeps the
+    part that says what to do, bounded by the preparation line limit."""
+    diagnostic = ("registry lookup failed: " + "layer-sha " * 40
+                  + _DIAGNOSTIC_TAIL)
+    assert 400 < len(diagnostic) < fullsend_mod._MAX_PREPARE_LINE_CHARS
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_FAIL", "nojson")
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_ERR_TEXT", diagnostic)
+    with pytest.raises(FullsendPrepareError) as excinfo:
+        _runner(tmp_path).prepare()
+    assert diagnostic in str(excinfo.value)
+
+
+def test_prepare_diagnostic_line_is_bounded(tmp_path, fake_fullsend, monkeypatch):
+    limit = fullsend_mod._MAX_PREPARE_LINE_CHARS
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_FAIL", "nojson")
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_ERR_TEXT",
+                       "registry lookup failed: " + "layer-sha " * 400)
+    with pytest.raises(FullsendPrepareError) as excinfo:
+        _runner(tmp_path).prepare()
+    line = next(line for line in str(excinfo.value).splitlines()
+                if line.startswith("registry lookup failed"))
+    assert len(line) == limit and line.endswith("…")
+
+
+@pytest.mark.parametrize("kind", ["image-unresolvable", "sandbox-preflight"])
+def test_prepare_long_json_hint_keeps_its_tail(
+        tmp_path, fake_fullsend, monkeypatch, capsys, kind):
+    """A long actionable ``error.hint`` survives whole in a fatal error and in
+    an advisory warning, both bounded."""
+    hint = ("check the registry mirror configuration: "
+            + "mirror-entry " * 35 + _DIAGNOSTIC_TAIL)
+    assert 400 < len(hint) < fullsend_mod._MAX_PREPARE_LINE_CHARS
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_JSON", _prepare_json(
+        ok=False, error={"kind": kind, "message": "it broke", "hint": hint}))
+    if kind == "sandbox-preflight":
+        _runner(tmp_path).prepare()
+        assert hint in capsys.readouterr().out
+        return
+    with pytest.raises(FullsendPrepareError) as excinfo:
+        _runner(tmp_path).prepare()
+    assert f"{kind}; it broke; {hint}\n" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("kind", ["image-unresolvable", "sandbox-preflight"])
+@pytest.mark.parametrize("value, fragments", [
+    # a line separator splits the value when the stream is split into lines
+    ("pull\u2028secret-value-1",
+     ("pull\u2028secret-value-1", "pullsecret-value-1")),
+    # terminal control in the value; printed bare it is the stripped text
+    ("tok\x1b[0men-value-12345", ("tok\x1b[0men-value-12345", "token-value-12345")),
+    # an encoded line break: the value and each of its lines are masked
+    ("line-one-value-1%0Aline-two-value-2",
+     ("line-one-value-1", "line-two-value-2")),
+])
+def test_prepare_cross_stream_masks_survive_normalisation(
+        tmp_path, fake_fullsend, monkeypatch, capsys, kind, value, fragments):
+    """A value registered with ``::add-mask::`` stays masked in the console
+    note and in the JSON summary — fatal error or advisory warning — when it
+    is printed with its control characters or line separators, or without
+    them: the masks are applied to the whole original streams before they
+    are split or stripped, and their normalised forms afterwards."""
+    decoded = value.replace("%0A", "\n")
+    stdout_echo = "stdout echo " + decoded
+    stderr_echo = "\n".join(f"stderr echo {fragment}" for fragment in
+                            (decoded, *fragments))
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_OUT_TEXT",
+                       f"::add-mask::{value}\n{stdout_echo}")
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_ERR_TEXT", stderr_echo)
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_JSON", _prepare_json(
+        ok=False, error={"kind": kind, "message": f"denied for {decoded}",
+                         "hint": f"retry without {fragments[-1]}"}))
+    if kind == "sandbox-preflight":
+        _runner(tmp_path).prepare()
+        shown = capsys.readouterr().out
+    else:
+        with pytest.raises(FullsendPrepareError) as excinfo:
+            _runner(tmp_path).prepare()
+        shown = str(excinfo.value)
+        # The console note carries the echoes, masked in place.
+        assert "stdout echo ***" in shown
+        assert "stderr echo ***" in shown
+    assert "denied for ***" in shown
+    for fragment in (decoded, *fragments):
+        assert fragment not in shown
+        assert fragment.replace("\u2028", "") not in shown
+
+
+@pytest.mark.parametrize("kind", ["sandbox-preflight", "sandbox-cleanup"])
+def test_advisory_prepare_failure_warns_and_cases_run(tmp_path, fake_bin, kind):
+    """A single-attempt sandbox preflight failure (kind ``sandbox-preflight``
+    or ``sandbox-cleanup``) is a warning with the kind and hint — and, for a
+    failed cleanup, the sandbox left behind: both cases still run and the
+    run exits 0."""
+    project = _fullsend_case_project(tmp_path)
+    env, _record, calls = _prepare_env(
+        fake_bin, tmp_path, FAKE_FULLSEND_ARTIFACTS="1",
+        FAKE_FULLSEND_PREPARE_FAIL="1", FAKE_FULLSEND_PREPARE_KIND=kind,
+        FAKE_FULLSEND_PREPARE_HINT="raise sandbox_timeout_seconds",
+        FAKE_FULLSEND_MASK="masked-value-123456")
+    exec_result, output_dir, _workspace = _run_execute(project, env, parallelism=2)
+    assert exec_result.returncode == 0, exec_result.stderr
+
+    entries = _actual_calls(_read_calls(calls))
+    assert [e["argv"][0] for e in entries] == ["prepare", "run", "run"]
+    warning = next(line for line in exec_result.stdout.splitlines()
+                   if "WARNING: fullsend prepare failed" in line)
+    assert f"({kind}; prepare failed (fake); raise sandbox_timeout_seconds" in warning
+    assert ("left-behind-sbx" in warning) == (kind == "sandbox-cleanup")
+    assert "masked-value-123456" not in exec_result.stdout
+    assert re.search(r"  eval \| Preparation FAILED \(exit 1\) \(\d+s\)",
+                     exec_result.stdout)
+    for case_id in ("case-001", "case-002"):
+        assert (output_dir / "cases" / case_id / "run_result.json").is_file()
+
+
+def test_cached_image_preparation_succeeds_and_cases_run(tmp_path, fake_bin):
+    """An already-cached image is the cheap path: prepare reports success
+    (``ok`` with a cached image), no warning is printed, and both cases
+    still run after the one preparation (#348)."""
+    project = _fullsend_case_project(tmp_path)
+    env, _record, calls = _prepare_env(
+        fake_bin, tmp_path, FAKE_FULLSEND_ARTIFACTS="1",
+        FAKE_FULLSEND_PREPARE_JSON=_prepare_json(
+            ok=True, image=_IMAGE, cached=True))
+    exec_result, output_dir, _workspace = _run_execute(project, env, parallelism=2)
+    assert exec_result.returncode == 0, exec_result.stderr
+
+    entries = _actual_calls(_read_calls(calls))
+    assert [e["argv"][0] for e in entries] == ["prepare", "run", "run"]
+    assert "WARNING: fullsend prepare" not in exec_result.stdout
+    assert "no 'prepare' subcommand" not in exec_result.stdout
+    assert re.search(r"  eval \| Prepared \(\d+s\)", exec_result.stdout)
+    for case_id in ("case-001", "case-002"):
+        assert (output_dir / "cases" / case_id / "run_result.json").is_file()
+
+
+def test_old_fullsend_binary_warns_and_concurrent_cases_still_run(
+        tmp_path, fake_bin):
+    """End to end, a fullsend that predates ``prepare`` (the fake fails both
+    the capability probe and a real ``prepare`` as an unknown command) is not
+    a failed run: two concurrent cases run, the exit is 0, a WARNING is on
+    stdout, and the log shows the probe and then the runs — never a real
+    prepare."""
+    project = _fullsend_case_project(tmp_path)
+    env, _record, calls = _prepare_env(
+        fake_bin, tmp_path, FAKE_FULLSEND_ARTIFACTS="1",
+        FAKE_FULLSEND_NO_PREPARE="1")
+    exec_result, output_dir, _workspace = _run_execute(project, env, parallelism=2)
+    assert exec_result.returncode == 0, exec_result.stderr
+    assert "parallelism=2" in exec_result.stderr
+    assert "WARNING" in exec_result.stdout
+    assert "no 'prepare' subcommand" in exec_result.stdout
+
+    # Unrelated version probes (provenance) are ignored.
+    logged = [e["argv"] for e in _read_calls(calls)
+              if e["argv"] not in (["--version"], ["version"])]
+    assert logged[0] == ["prepare", "--help"]  # the probe, before any case
+    assert [argv[0] for argv in logged[1:]] == ["run", "run"]
+    assert _prepare_calls(_read_calls(calls)) == []
+    for case_id in ("case-001", "case-002"):
+        assert (output_dir / "cases" / case_id / "run_result.json").is_file()
+
+
+def _run_with_extra_args(tmp_path, fake_bin, extra_args, **env_extra):
+    """Two cases, parallelism 2, ``runner.extra_args`` set; returns the
+    execute result, the prepare calls and the run calls."""
+    project = _fullsend_case_project(tmp_path)
+    cfg = yaml.safe_load((project / "eval.yaml").read_text())
+    cfg["runner"]["extra_args"] = extra_args
+    (project / "eval.yaml").write_text(yaml.dump(cfg))
+    env, record, calls = _prepare_env(fake_bin, tmp_path,
+                                      FAKE_FULLSEND_ARTIFACTS="1", **env_extra)
+    exec_result, output_dir, workspace = _run_execute(project, env, parallelism=2)
+    assert exec_result.returncode == 0, exec_result.stderr
+    entries = _actual_calls(_read_calls(calls))
+    runs = [e for e in entries if e["argv"][0] == "run"]
+    assert len(runs) == 2
+    return project, exec_result, _prepare_calls(entries), runs
+
+
+def test_prepare_receives_forge_and_runs_keep_extra_args(tmp_path, fake_bin):
+    """``--forge github`` in extra_args reaches prepare (after its fixed
+    arguments); the cases keep their original args, and no blanket
+    extra_args warning is printed (#348)."""
+    project, exec_result, prepares, runs = _run_with_extra_args(
+        tmp_path, fake_bin, ["--forge", "github"], GITHUB_ACTIONS="true")
+    assert len(prepares) == 1
+    assert prepares[0]["argv"] == [
+        "prepare", "rfe-creator-eval",
+        "--fullsend-dir", str((project / ".fullsend").resolve()), "--json",
+        "--forge", "github"]
+    assert prepares[0]["env"]["GITHUB_ACTIONS"] == "true"
+    for run in runs:
+        assert run["argv"][-2:] == ["--forge", "github"]
+    assert "does not receive" not in exec_result.stdout
+    assert "WARNING: fullsend prepare" not in exec_result.stdout
+
+
+def test_prepare_forwards_only_supported_extra_args_in_order(tmp_path, fake_bin):
+    """Mixed split and equals forms, repeated ``--env-file`` and
+    ``--offline`` reach prepare in their original order and spelling;
+    ``--keep-sandbox`` does not. The runs keep every original arg."""
+    extra = ["--env-file", "one.env", "--keep-sandbox", "--forge=github",
+             "--offline", "--event-file=event.json", "--env-file=two.env",
+             "--env-file", "one.env"]
+    project, exec_result, prepares, runs = _run_with_extra_args(
+        tmp_path, fake_bin, extra)
+    assert len(prepares) == 1
+    assert prepares[0]["argv"][2:] == [
+        "--fullsend-dir", str((project / ".fullsend").resolve()), "--json",
+        "--env-file", "one.env", "--forge=github", "--offline",
+        "--event-file=event.json", "--env-file=two.env",
+        "--env-file", "one.env"]
+    assert "--keep-sandbox" not in prepares[0]["argv"]
+    for run in runs:
+        assert run["argv"][-len(extra):] == extra
+    assert "does not receive" not in exec_result.stdout
+    assert "WARNING: fullsend prepare" not in exec_result.stdout
+
+
+@pytest.mark.parametrize("extra_args, expected", [
+    ([], []),
+    (["--keep-sandbox", "--no-post-script=false", "--label", "x"], []),
+    (["--forge", "gitlab"], ["--forge", "gitlab"]),
+    (["--forge=gitlab", "--offline=true"], ["--forge=gitlab", "--offline=true"]),
+    (["--env-file", "a", "--env-file", "a"], ["--env-file", "a", "--env-file", "a"]),
+    (["--event-file", "e.json", "--keep-sandbox"], ["--event-file", "e.json"]),
+    (["--forgery", "x", "--offlines"], []),
+])
+def test_prepare_extra_args_selection(extra_args, expected):
+    assert fullsend_mod._prepare_extra_args(extra_args) == expected
+
+
+_CLI_STEP_RUNNER = {"type": "cli", "command": ["bash", "-c", "echo hi"]}
+
+
+def _run_multi_step(tmp_path, fake_bin, steps):
+    """Two-case multi-step eval under a fullsend top-level runner, run with
+    ``--parallelism 2``. Returns the execute result and the logged calls."""
+    project = tmp_path / "project"
+    for case_id in ("case-001", "case-002"):
+        (project / "cases" / case_id).mkdir(parents=True)
+        (project / "cases" / case_id / "input.yaml").write_text(
+            yaml.dump({"prompt": f"hello from {case_id}"}))
+    (project / ".claude" / "skills" / "rfe.speedrun").mkdir(parents=True)
+    (project / ".claude" / "skills" / "rfe.speedrun" / "SKILL.md").write_text("# s")
+    (project / ".fullsend").mkdir()
+    (project / ".fullsend" / "config.yaml").write_text("agents: []\n")
+    (project / "eval.yaml").write_text(yaml.dump({
+        "name": "fullsend-multistep",
+        "execution": {"steps": steps},
+        "runner": {"type": "fullsend", "agent": "rfe-creator-eval"},
+        "models": {"skill": "opus"},
+        "dataset": {"path": "cases", "schema": "Each case has a prompt"},
+    }))
+    env, _record, calls = _prepare_env(fake_bin, tmp_path,
+                                       FAKE_FULLSEND_ARTIFACTS="1")
+    ws_result = _run_script("workspace.py", ["--config", "eval.yaml",
+                                             "--run-id", "r1"],
+                            cwd=project, env=env)
+    assert ws_result.returncode == 0, ws_result.stderr
+    workspace = next(Path(line.split(":", 1)[1].strip())
+                     for line in ws_result.stdout.splitlines()
+                     if line.startswith("WORKSPACE:"))
+    output_dir = tmp_path / "runs" / "fullsend-multistep" / "r1"
+    output_dir.mkdir(parents=True)
+    exec_result = _run_script("execute.py", [
+        "--workspace", str(workspace), "--model", "opus",
+        "--output", str(output_dir), "--config", str(project / "eval.yaml"),
+        "--run-id", "r1", "--parallelism", "2",
+    ], cwd=project, env=env)
+    return exec_result, (_read_calls(calls) if calls.exists() else [])
+
+
+def test_multi_step_run_with_every_step_overriding_the_runner_is_not_prepared(
+        tmp_path, fake_bin):
+    """Concurrent multi-step cases whose steps *all* declare their own
+    runner never run the top-level fullsend runner, so it is not prepared
+    (#348)."""
+    exec_result, entries = _run_multi_step(tmp_path, fake_bin, [
+        {"id": "s1", "prompt": "{{ input.prompt }}",
+         "runner": _CLI_STEP_RUNNER},
+        {"id": "s2", "prompt": "{{ input.prompt }}",
+         "runner": _CLI_STEP_RUNNER}])
+    assert exec_result.returncode == 0, exec_result.stderr
+    # Really concurrent: the exclusion is not a side effect of sequencing.
+    assert "parallelism=2" in exec_result.stderr
+    # Only probes (the provenance version read) may appear in the log.
+    assert _actual_calls(entries) == []
+
+
+def test_multi_step_run_with_an_inheriting_step_prepares_once(tmp_path,
+                                                              fake_bin):
+    """A step without its own runner inherits the top-level fullsend runner
+    and needs its image warmed: with at least one such step, concurrent
+    multi-step cases get exactly one prepare, before any case runs (#348)."""
+    exec_result, entries = _run_multi_step(tmp_path, fake_bin, [
+        {"id": "s1", "prompt": "{{ input.prompt }}",
+         "runner": _CLI_STEP_RUNNER},
+        {"id": "s2", "skill": "rfe.speedrun",
+         "arguments": "{{ input.prompt }}"}])
+    assert exec_result.returncode == 0, exec_result.stderr
+    assert "parallelism=2" in exec_result.stderr
+    actual = _actual_calls(entries)
+    assert len(_prepare_calls(entries)) == 1
+    assert actual[0]["argv"][0] == "prepare"  # before every case
+    assert [e["argv"][0] for e in actual].count("run") == 2
+
+
+def test_prepare_timeout_stops_the_process_group(tmp_path, fake_fullsend,
+                                                 monkeypatch):
+    """A prepare timeout terminates fullsend's whole process group: the
+    child of an in-flight pull dies with the leader, not after it."""
+    child_pid = tmp_path / "child.pid"
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_HANG", "1")
+    monkeypatch.setenv("FAKE_FULLSEND_CHILD_PID", str(child_pid))
+    runner = _runner(tmp_path, term_grace_s=2)
+    with pytest.raises(FullsendPrepareError, match="Timed out"):
+        runner.prepare(timeout_s=1)
+    pid = int(child_pid.read_text())
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail(f"prepare left child pid {pid} alive after the timeout")
+
+
+def test_non_fullsend_runner_never_prepares(tmp_path, fake_bin):
+    """Two concurrent cases under a cli runner never invoke fullsend prepare,
+    even with a fullsend on PATH."""
+    project = tmp_path / "cli-project"
+    for case_id in ("case-001", "case-002"):
+        (project / "cases" / case_id).mkdir(parents=True)
+        (project / "cases" / case_id / "input.yaml").write_text(
+            yaml.dump({"prompt": "hello"}))
+    (project / "eval.yaml").write_text(yaml.dump({
+        "name": "cli-case-prepare",
+        "execution": {"skill": "test-echo", "mode": "case",
+                      "arguments": "{prompt}"},
+        "runner": {"type": "cli", "command": ["bash", "-c", "echo hi"]},
+        "models": {"skill": "test-model"},
+        "dataset": {"path": "cases", "schema": "Each case has a prompt"},
+    }))
+    calls = tmp_path / "calls.jsonl"
+    runs_dir = tmp_path / "runs"
+    # A Python child must activate the venv itself, as in _prepare_env.
+    env = {k: v for k, v in os.environ.items()
+           if k != "_AGENT_EVAL_BOOTSTRAP_DONE"}
+    env.update({
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        "AGENT_EVAL_RUNS_DIR": str(runs_dir),
+        "FAKE_FULLSEND_CALLS": str(calls)})
+    ws_result = _run_script("workspace.py", ["--config", "eval.yaml",
+                                             "--run-id", "r1"],
+                            cwd=project, env=env)
+    assert ws_result.returncode == 0, ws_result.stderr
+    workspace = next(Path(line.split(":", 1)[1].strip())
+                     for line in ws_result.stdout.splitlines()
+                     if line.startswith("WORKSPACE:"))
+    output_dir = runs_dir / "test-echo" / "r1"
+    output_dir.mkdir(parents=True)
+    exec_result = _run_script("execute.py", [
+        "--workspace", str(workspace), "--skill", "test-echo",
+        "--model", "test-model", "--output", str(output_dir),
+        "--config", str(project / "eval.yaml"), "--run-id", "r1",
+        "--parallelism", "2",
+    ], cwd=project, env=env)
+    assert exec_result.returncode == 0, exec_result.stderr
+    # Really concurrent, so only the runner type excludes the preparation.
+    assert "parallelism=2" in exec_result.stderr
+    # The fake fullsend was on PATH the whole time and was never called.
+    assert not calls.exists()
 
 
 # ── Run provenance ───────────────────────────────────────────────────
@@ -4147,3 +4974,184 @@ class TestFullsendConsoleStreaming:
             console.join(5)
             console.detach()
             proc.wait(timeout=5)
+
+
+# ── fullsend prepare: old binaries and --json failures (#348) ─────────
+
+def _prepare_json(**fields):
+    return json.dumps(fields)
+
+
+def test_prepare_skips_with_warning_when_binary_has_no_prepare(
+        tmp_path, fake_fullsend, monkeypatch, capsys):
+    """A fullsend that predates ``prepare`` is not a preparation failure: a
+    WARNING names the binary and the fullsend that ships it, the real
+    ``prepare`` is never invoked and nothing is raised."""
+    calls = tmp_path / "calls.jsonl"
+    monkeypatch.setenv("FAKE_FULLSEND_CALLS", str(calls))
+    monkeypatch.setenv("FAKE_FULLSEND_NO_PREPARE", "1")
+    _runner(tmp_path).prepare()
+    out = capsys.readouterr().out
+    assert "WARNING" in out
+    assert "no 'prepare' subcommand" in out
+    assert "v0.58.0" in out
+    # Only the capability probe ran; the real prepare never did.
+    assert [e["argv"] for e in _read_calls(calls)] == [["prepare", "--help"]]
+    assert _prepare_calls(_read_calls(calls)) == []
+
+
+def test_prepare_runs_json_when_binary_has_prepare(
+        tmp_path, fake_fullsend, monkeypatch):
+    calls = tmp_path / "calls.jsonl"
+    monkeypatch.setenv("FAKE_FULLSEND_CALLS", str(calls))
+    _runner(tmp_path).prepare()
+    (entry,) = _prepare_calls(_read_calls(calls))
+    assert entry["argv"][0] == "prepare"
+    assert entry["argv"][-1] == "--json"
+
+
+def test_prepare_probe_launch_error_falls_through_to_the_real_call(tmp_path):
+    """A probe that cannot launch says nothing about the binary's age: the
+    real call's launch error is the failure."""
+    runner = _runner(tmp_path, binary=str(tmp_path / "does-not-exist"))
+    with pytest.raises(FullsendPrepareError) as excinfo:
+        runner.prepare()
+    assert "No such file or directory" in str(excinfo.value)
+
+
+def test_prepare_probe_timeout_falls_through_to_the_real_call(
+        tmp_path, fake_fullsend, monkeypatch):
+    """A probe that never answers says nothing about the binary's age: after
+    the probe timeout the real ``prepare`` runs and reports its own result."""
+    calls = tmp_path / "calls.jsonl"
+    monkeypatch.setenv("FAKE_FULLSEND_CALLS", str(calls))
+    monkeypatch.setenv("FAKE_FULLSEND_PROBE_HANG", "1")
+    monkeypatch.setattr(fullsend_mod, "_PROBE_TIMEOUT_S", 0.5)
+    _runner(tmp_path).prepare()
+    (entry,) = _prepare_calls(_read_calls(calls))
+    assert entry["argv"][-1] == "--json"
+
+
+@pytest.mark.parametrize("stdout, expected_info, expected_rest", [
+    # compact: one line
+    ('{"ok": false, "error": {"kind": "x"}}',
+     {"ok": False, "error": {"kind": "x"}}, ""),
+    # pretty-printed, as fullsend writes it
+    ('{\n  "ok": false,\n  "error": {\n    "kind": "x"\n  }\n}\n',
+     {"ok": False, "error": {"kind": "x"}}, ""),
+    # a preceding workflow-command line stays in the rest
+    ('::add-mask::s3cret\n{\n  "ok": false\n}\n',
+     {"ok": False}, "::add-mask::s3cret"),
+    ('noise\n{"ok": false}', {"ok": False}, "noise"),
+])
+def test_parse_prepare_json_accepts_the_trailing_object(
+        stdout, expected_info, expected_rest):
+    info, rest = fullsend_mod._parse_prepare_json(stdout)
+    assert info == expected_info
+    assert rest == expected_rest
+
+
+@pytest.mark.parametrize("stdout", [
+    "",
+    "just junk",
+    "{\n  not json\n}\n",
+    '{"ok": false}\ntrailing junk',
+    "[1, 2]",
+    "x\n[\n  1\n]\n",
+    "x\n{\n  \"a\": " + "[" * 100000,
+])
+def test_parse_prepare_json_rejects_everything_else(stdout):
+    assert fullsend_mod._parse_prepare_json(stdout) == (None, stdout)
+
+
+def test_prepare_compact_json_object_still_parses(
+        tmp_path, fake_fullsend, monkeypatch):
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_COMPACT", "1")
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_JSON", _prepare_json(
+        ok=False,
+        error={"kind": "registry-auth", "message": "pull denied",
+               "hint": "log in"}))
+    with pytest.raises(FullsendPrepareError) as excinfo:
+        _runner(tmp_path).prepare()
+    assert "pull denied" in str(excinfo.value)
+
+
+def test_prepare_object_without_error_kind_keeps_the_console(
+        tmp_path, fake_fullsend, monkeypatch):
+    """A parsed object with no usable ``error.kind`` is not summarised, so it
+    must stay in the captured console rather than be dropped with ``rest``."""
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_JSON", _prepare_json(
+        ok=False, detail="distinctive-object-text"))
+    with pytest.raises(FullsendPrepareError) as excinfo:
+        _runner(tmp_path).prepare()
+    assert "distinctive-object-text" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("kind", ["sandbox-preflight", "sandbox-cleanup"])
+def test_prepare_sandbox_failure_is_a_warning(
+        tmp_path, fake_fullsend, monkeypatch, capsys, kind):
+    """A single-attempt sandbox preflight failure must not abort the eval:
+    each case's run retries sandbox creation."""
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_JSON", _prepare_json(
+        ok=False,
+        error={"kind": kind, "message": "sandbox create timed out",
+               "hint": "raise sandbox_timeout_seconds"},
+        preflight={"sandbox": "left-behind-sbx", "cleanup": "failed"}))
+    _runner(tmp_path).prepare()  # does not raise
+    out = capsys.readouterr().out
+    assert "WARNING" in out
+    assert kind in out
+    assert "sandbox create timed out" in out
+    assert "raise sandbox_timeout_seconds" in out
+    assert ("left-behind-sbx" in out) == (kind == "sandbox-cleanup")
+
+
+@pytest.mark.parametrize("kind", [
+    "configuration", "openshell-unavailable", "gateway-unavailable",
+    "image-unresolvable", "registry-auth", "disk-space", "canceled",
+    "some-future-kind"])
+def test_prepare_other_json_failure_kinds_raise(
+        tmp_path, fake_fullsend, monkeypatch, kind):
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_JSON", _prepare_json(
+        ok=False, error={"kind": kind, "message": "it broke",
+                         "hint": "do the thing"}))
+    with pytest.raises(FullsendPrepareError) as excinfo:
+        _runner(tmp_path).prepare()
+    message = str(excinfo.value)
+    # The kind, message and hint lead; the console note follows, without the
+    # raw JSON line repeated.
+    assert message.startswith(f"{kind}; it broke; do the thing\n")
+    assert "fullsend prepare failed" in message
+    assert "progress: resolving image" in message
+    assert '"ok"' not in message
+
+
+def test_prepare_json_failure_fields_are_redacted(
+        tmp_path, fake_fullsend, monkeypatch):
+    monkeypatch.setenv("PREPARE_SECRET_TOKEN", "opaque-token-abcdef")
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_JSON", _prepare_json(
+        ok=False, error={"kind": "registry-auth",
+                         "message": "denied for opaque-token-abcdef",
+                         "hint": ""}))
+    with pytest.raises(FullsendPrepareError) as excinfo:
+        _runner(tmp_path).prepare()
+    assert "opaque-token-abcdef" not in str(excinfo.value)
+    assert "registry-auth; denied for ***" in str(excinfo.value)
+
+
+def test_prepare_json_success_is_ignored_on_exit_zero(
+        tmp_path, fake_fullsend, monkeypatch):
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_JSON", _prepare_json(ok=True))
+    _runner(tmp_path).prepare()
+
+
+def test_prepare_nonzero_without_json_still_raises(
+        tmp_path, fake_fullsend, monkeypatch):
+    """The non-JSON failure path (stdout without an error object) raises as
+    before, with the console in the message."""
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_FAIL", "nojson")
+    monkeypatch.setenv("FAKE_FULLSEND_PREPARE_ERR_TEXT", "widget assembly failed")
+    with pytest.raises(FullsendPrepareError) as excinfo:
+        _runner(tmp_path).prepare()
+    assert "widget assembly failed" in str(excinfo.value)
+    assert str(excinfo.value).startswith("fullsend prepare failed")
