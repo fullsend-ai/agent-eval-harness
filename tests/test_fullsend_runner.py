@@ -1917,9 +1917,9 @@ def test_prepare_runs_once_before_every_case(tmp_path, fake_bin, source):
 
 
 def test_prepare_skipped_for_a_single_selected_case(tmp_path, fake_bin):
-    """One selected case has no concurrent cold-pull race, however high the
-    requested parallelism: prepare is skipped and the case just runs
-    (#348)."""
+    """One selected case pays its own pull either way, however high the
+    requested parallelism: prepare would only duplicate its sandbox
+    creation, so it is skipped and the case just runs (#348, #352)."""
     project = _fullsend_case_project(tmp_path)
     import shutil
     shutil.rmtree(project / "cases" / "case-002")
@@ -1933,16 +1933,22 @@ def test_prepare_skipped_for_a_single_selected_case(tmp_path, fake_bin):
     assert (output_dir / "cases" / "case-001" / "run_result.json").is_file()
 
 
-def test_prepare_skipped_for_sequential_cases(tmp_path, fake_bin):
-    """A sequential run (parallelism 1) has no concurrent cold-pull race
-    either: prepare is skipped and every case just runs (#348)."""
+def test_prepare_runs_once_before_sequential_cases(tmp_path, fake_bin):
+    """A sequential run (parallelism 1) of two or more cases is prepared
+    too: without it the first case cold-pulls the sandbox image inside
+    fullsend's sandbox-create window (#352). Prepare runs once, before the
+    first case."""
     project = _fullsend_case_project(tmp_path)
     env, record, calls = _prepare_env(fake_bin, tmp_path,
                                       FAKE_FULLSEND_ARTIFACTS="1")
     exec_result, output_dir, workspace = _run_execute(project, env)
     assert exec_result.returncode == 0, exec_result.stderr
+    assert "parallelism=" not in exec_result.stderr  # really sequential
     entries = _actual_calls(_read_calls(calls))
-    assert [e["argv"][0] for e in entries] == ["run", "run"]  # no prepare
+    assert [e["argv"][0] for e in entries] == ["prepare", "run", "run"]
+    lines = exec_result.stdout.splitlines()
+    assert lines.index(next(line for line in lines if "| Prepared (" in line)) \
+        < lines.index(next(line for line in lines if "| Running: " in line))
     for case_id in ("case-001", "case-002"):
         assert (output_dir / "cases" / case_id / "run_result.json").is_file()
 

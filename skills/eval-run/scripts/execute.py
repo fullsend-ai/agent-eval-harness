@@ -2357,22 +2357,25 @@ def _execute_per_case(args, config, runner, runner_cls,
         # any case, after the suite-level hook outputs, with the same binary
         # and the environment the cases start from (execution/runner env plus
         # before_all hook env — before_each env is not part of it, prepare
-        # has already run by then) — but only when at least two selected
-        # cases actually run concurrently: concurrent cold pulls of the
+        # has already run by then) — whenever at least two cases are
+        # selected, concurrent or sequential. Concurrent cold pulls of the
         # sandbox image are a possible contributor to runner disk exhaustion
-        # (#348), and a single case or a sequential run has no concurrent
-        # pull to race. A fatal preparation failure fails the run before a
+        # (#348), and even a sequential run's first case would otherwise
+        # cold-pull the image inside fullsend's sandbox-create window
+        # (#352). A single case pays its own pull either way, so preparing
+        # would only duplicate its sandbox creation: it is skipped there.
+        # A fatal preparation failure fails the run before a
         # case starts; an old binary and the advisory kinds warn and
         # continue. A multi-step pipeline is prepared too, unless every step
         # declares its own runner: a step without one inherits the top-level
         # runner and needs its image warmed, so only a pipeline whose steps
         # all override it never runs the top-level runner.
         prepare = getattr(runner, "prepare", None)
-        concurrent_cases = len(case_order) > 1 and effective_parallelism > 1
+        multiple_cases = len(case_order) > 1
         steps = config.execution.steps
         all_steps_override_runner = bool(steps) and all(
             getattr(step, "runner", None) for step in steps)
-        if (concurrent_cases and not all_steps_override_runner
+        if (multiple_cases and not all_steps_override_runner
                 and callable(prepare)):
             try:
                 prepare(extra_env=global_hook_outputs.get("env") or None)
