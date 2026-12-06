@@ -326,10 +326,6 @@ def _write_multi_step_case_package(config, config_path, bundled_cfg, case_dir,
     raw_judges = bundled_cfg.get("judges") or []
     for step in steps:
         sid = step.id
-        if step.continue_from:
-            raise ValueError(
-                f"Harbor generation: step '{sid}' uses continue_from, which is "
-                "local-only — Harbor steps run as separate agent sessions.")
         is_skill = bool(step.skill and step.skill.strip())
         template = step.arguments if is_skill else step.prompt
         try:
@@ -413,6 +409,16 @@ def _write_multi_step_case_package(config, config_path, bundled_cfg, case_dir,
     return task_dir
 
 
+def reject_local_only_steps(config: EvalConfig) -> None:
+    """Reject step options Harbor cannot honor. Called on generation and on
+    reuse of pre-generated packages, which skips generation entirely."""
+    for step in config.execution.steps:
+        if step.continue_from:
+            raise ValueError(
+                f"Harbor: step '{step.id}' uses continue_from, which is "
+                "local-only — Harbor steps run as separate agent sessions.")
+
+
 def generate_tasks(
     config: EvalConfig,
     config_path: Path,
@@ -437,6 +443,7 @@ def generate_tasks(
         raise ValueError(
             "Harbor workdir must be an absolute path without shell "
             f"metacharacters: {workdir!r}")
+    reject_local_only_steps(config)
 
     args_template = arguments if arguments is not None else config.execution.arguments
     # Resolve through EvalConfig.resolve_skill() so configs authored with only
