@@ -315,6 +315,22 @@ outputs:
         names = {p.name for p in (cw / "output").iterdir()}
         assert {"strategy-refine.md", "strategy-review.md"} <= names
 
+    def test_step_logs_are_written_byte_for_byte(self, tmp_path):
+        cfg = self._cfg(tmp_path)
+        cw = self._case(tmp_path)
+        out = tmp_path / "run"
+        out.mkdir()
+
+        class _NoNewline(_FakeRunner):
+            def execute(self, target=None, **kw):
+                super().execute(target=target, **kw)
+                return _result(target=target, stdout="no-trailing-newline")
+
+        ex._run_multi_step_case(_NoNewline(), "case-1", cw, out, "opus",
+                                None, None, "", 5.0, 600, 1, 1, cfg)
+        log = out / "cases" / "case-1" / "steps" / "refine" / "stdout.log"
+        assert log.read_text() == "no-trailing-newline"
+
     def test_on_failure_fail_aborts_remaining_steps(self, tmp_path):
         cfg = self._cfg(tmp_path)
         cw = self._case(tmp_path)
@@ -903,3 +919,281 @@ def test_finalize_strict_persists_the_final_exit_code(tmp_path, monkeypatch, cap
     same, code = ex._finalize_strict(path, clean, 0)
     assert code == 0 and same is clean and "strict_failures" not in json.loads(path.read_text())
 
+
+
+# ---------------------------------------------------------------------------
+# Named hook results + repeat_until / max_attempts (#210)
+# ---------------------------------------------------------------------------
+
+_VALIDATE_HOOK = """
+hooks:
+  after_step:
+    - id: validate
+      command: 'test "$(cat answer.txt)" = 42 || { echo "found $(cat answer.txt)"; exit 1; }'
+"""
+
+
+class _AnswerFake(_FakeRunner):
+    """Writes the next answer for its target into answer.txt; records the
+    prompt and resume kwargs of every call; reports one session per target."""
+
+    def __init__(self, answers, fail_targets=()):
+        super().__init__([], fail_targets)
+        self.answers = {k: list(v) for k, v in answers.items()}
+
+    def execute(self, target=None, args="", workspace=None, model=None, **kw):
+        self.capture.append({"target": target, "args": args,
+                             "resume": kw.get("resume_session_id")})
+        Path(workspace, "answer.txt").write_text(self.answers[target].pop(0))
+        res = _result(exit_code=1 if target in self.fail_targets else 0,
+                      target=target)
+        res.session_id = f"sess-{target}"
+        return res
+
+    def cleanup_session(self, workspace):
+        pass
+
+
+class TestRepeatUntil:
+
+    _STEPS = """\
+    - {id: analyze, skill: s-analyze}
+    - id: fix
+      continue_from: analyze
+      prompt: "Validation failed: {{ hooks.validate.output }}"
+      repeat_until: "{{ hooks.validate.exit_code == 0 }}"
+      max_attempts: 2
+"""
+
+    def _run(self, tmp_path, runner, steps=None, hooks=_VALIDATE_HOOK):
+        from agent_eval.hooks import build_hook_env
+        cfgf = _write(tmp_path, f"""
+name: t
+execution:
+  mode: case
+  steps:
+{steps or self._STEPS}
+dataset: {{path: __TMP__/cases}}
+outputs:
+  - path: output
+""" + hooks)
+        cfg = EvalConfig.from_yaml(cfgf)
+        cw = tmp_path / "cases" / "case-1"
+        cw.mkdir(parents=True)
+        (cw / "input.yaml").write_text("id: '1'\n")
+        out = tmp_path / "run"
+        out.mkdir()
+        hook_env = build_hook_env(
+            workspace=str(tmp_path), run_id="r", config_path=str(cfgf),
+            project_root=str(Path.cwd()), model="opus")
+        _, res = ex._run_multi_step_case(
+            runner, "case-1", cw, out, "opus", None, None, "",
+            5.0, 600, 1, 1, cfg, hook_env=hook_env)
+        return res, out
+
+    def test_retries_until_the_hook_passes(self, tmp_path):
+        runner = _AnswerFake({"s-analyze": ["40"], None: ["41", "42"]})
+        res, out = self._run(tmp_path, runner)
+        assert res["exit_code"] == 0, res.get("error")
+        fix = res["steps"]["fix"]
+        assert fix["attempts"] == 2 and fix["repeat_until_met"] is True
+        assert fix["cost_usd"] == pytest.approx(0.02)   # both attempts
+        calls = runner.capture
+        # the validator's latest output reached each attempt's prompt
+        assert "found 40" in calls[1]["args"]
+        assert "found 41" in calls[2]["args"]
+        # attempt 1 resumes analyze; attempt 2 resumes fix's own session
+        assert [c["resume"] for c in calls] == [None, "sess-s-analyze", "sess-None"]
+        # every attempt in the step log; per-attempt hook logs kept
+        stdout = (out / "cases" / "case-1" / "steps" / "fix" / "stdout.log").read_text()
+        assert stdout.count("OUT-None") == 2
+        logs = {p.name for p in (out / "hooks").iterdir()}
+        assert any(n.startswith("after_step:fix.2") for n in logs)
+
+    def test_already_passing_runs_zero_attempts(self, tmp_path):
+        runner = _AnswerFake({"s-analyze": ["42"], None: []})
+        res, _ = self._run(tmp_path, runner)
+        assert [c["target"] for c in runner.capture] == ["s-analyze"]
+        fix = res["steps"]["fix"]
+        assert fix["attempts"] == 0 and fix["repeat_until_met"] is True
+        assert res["exit_code"] == 0
+
+    def test_gives_up_after_max_attempts(self, tmp_path):
+        runner = _AnswerFake({"s-analyze": ["40"], None: ["41", "41"]})
+        res, _ = self._run(tmp_path, runner)
+        fix = res["steps"]["fix"]
+        assert fix["attempts"] == 2 and fix["repeat_until_met"] is False
+        assert fix["exit_code"] == 1
+        assert "still false after 2" in fix["error"]
+        assert res["exit_code"] == 1
+        assert res.get("aborted_at_step") == "fix"
+
+    def test_give_up_with_on_failure_continue_runs_later_steps(self, tmp_path):
+        runner = _AnswerFake({"s-analyze": ["40"], None: ["41"],
+                              "s-report": ["x"]})
+        res, _ = self._run(tmp_path, runner, steps="""\
+    - {id: analyze, skill: s-analyze}
+    - {id: fix, prompt: "fix it", repeat_until: "{{ hooks.validate.exit_code == 0 }}",
+       max_attempts: 1, on_failure: continue}
+    - {id: report, skill: s-report}
+""")
+        assert [c["target"] for c in runner.capture] == [
+            "s-analyze", None, "s-report"]
+        assert res["steps"]["fix"]["repeat_until_met"] is False
+        assert res["exit_code"] == 1        # the step still failed the case
+
+    def test_a_failed_attempt_aborts_like_any_step(self, tmp_path):
+        runner = _AnswerFake({"s-analyze": ["40"], None: ["41", "42"]},
+                             fail_targets={None})
+        res, _ = self._run(tmp_path, runner)
+        assert [c["target"] for c in runner.capture] == ["s-analyze", None]
+        assert res.get("aborted_at_step") == "fix"
+
+    def test_a_hook_that_has_not_run_yet_counts_as_not_done(self, tmp_path):
+        runner = _AnswerFake({None: ["1", "2"]})
+        res, _ = self._run(tmp_path, runner, steps="""\
+    - {id: fix, prompt: go, repeat_until: "{{ hooks.never.exit_code == 0 }}",
+       max_attempts: 2}
+""", hooks="""
+hooks:
+  after_step:
+    - {id: never, command: "true", condition: "false"}
+""")
+        assert res["steps"]["fix"]["attempts"] == 2
+        assert res["steps"]["fix"]["repeat_until_met"] is False
+
+    def test_misspelled_field_is_an_error_not_a_silent_retry(self, tmp_path):
+        runner = _AnswerFake({"s-analyze": ["40"], None: ["41", "42"]})
+        res, _ = self._run(tmp_path, runner, steps="""\
+    - {id: analyze, skill: s-analyze}
+    - {id: fix, prompt: go, repeat_until: "{{ hooks.validate.exit_cod == 0 }}",
+       max_attempts: 2}
+""")
+        assert [c["target"] for c in runner.capture] == ["s-analyze"]  # no attempts spent
+        assert res["exit_code"] == 1
+        assert "undefined value" in res["error"]
+
+    def test_only_zero_attempt_steps_is_a_result_not_a_crash(self, tmp_path):
+        runner = _AnswerFake({})
+        res, _ = self._run(tmp_path, runner, steps="""\
+    - {id: fix, prompt: go, repeat_until: "{{ input.id == '1' }}", max_attempts: 2}
+""", hooks="")
+        assert runner.capture == []
+        assert res["exit_code"] == 0 and not res.get("error")
+        assert res["steps"]["fix"]["attempts"] == 0
+
+    def test_continuing_a_zero_attempt_step_resumes_its_source(self, tmp_path):
+        runner = _AnswerFake({"s-analyze": ["42"], "s-report": ["x"]})
+        res, _ = self._run(tmp_path, runner, steps="""\
+    - {id: analyze, skill: s-analyze}
+    - {id: fix, prompt: go, continue_from: analyze,
+       repeat_until: "{{ hooks.validate.exit_code == 0 }}", max_attempts: 2}
+    - {id: report, skill: s-report, continue_from: fix}
+""")
+        assert res["exit_code"] == 0, res.get("error")
+        assert [c["resume"] for c in runner.capture] == [None, "sess-s-analyze"]
+
+    def test_attempt_without_a_session_falls_back_to_the_source(self, tmp_path):
+        class _NoFirstSession(_AnswerFake):
+            calls = 0
+
+            def execute(self, target=None, **kw):
+                res = super().execute(target=target, **kw)
+                if target is None:
+                    type(self).calls += 1
+                    if self.calls == 1:
+                        res.session_id = None   # attempt 1 never started one
+                return res
+
+        runner = _NoFirstSession({"s-analyze": ["40"], None: ["41", "42"]})
+        res, _ = self._run(tmp_path, runner)
+        assert res["exit_code"] == 0, res.get("error")
+        assert [c["resume"] for c in runner.capture] == [
+            None, "sess-s-analyze", "sess-s-analyze"]
+
+    def test_non_boolean_repeat_until_is_an_error(self, tmp_path):
+        runner = _AnswerFake({None: ["1"]})
+        res, _ = self._run(tmp_path, runner, steps="""\
+    - {id: fix, prompt: go, repeat_until: "{{ 'yes' }}", max_attempts: 2}
+""", hooks="")
+        assert res["exit_code"] == 1
+        assert "must render True or False" in res["error"]
+
+    def test_condition_skipped_hook_keeps_its_last_result(self):
+        from agent_eval.config import HookEntry
+        from agent_eval.hooks import HookResult
+        hook = HookEntry(command="x", id="validate")
+        ctx = {"validate": {"exit_code": 1, "output": "bad", "step": "a",
+                            "timed_out": False}}
+        ex._record_hook_results(ctx, [HookResult(
+            hook=hook, phase="after_step:b", case_id="c", exit_code=0,
+            duration_s=0.0, skipped=True, timed_out=False, log_file=None)], "b")
+        assert ctx["validate"]["output"] == "bad"
+
+    @pytest.mark.parametrize("body,msg", [
+        ("execution:\n  steps:\n    - {id: a, skill: y, repeat_until: x}\n",
+         "needs max_attempts"),
+        ("execution:\n  steps:\n    - {id: a, skill: y, max_attempts: 2}\n",
+         "needs repeat_until"),
+        ("execution:\n  steps:\n    - {id: a, skill: y, repeat_until: x, max_attempts: 0}\n",
+         "positive integer"),
+        ("execution:\n  steps:\n    - {id: a, skill: y, repeat_until: x, max_attempts: true}\n",
+         "positive integer"),
+        ("execution:\n  steps:\n    - {id: a, skill: y}\n"
+         "hooks:\n  after_step:\n    - {id: my-hook, command: x}\n",
+         "must be an identifier"),
+        ("execution:\n  steps:\n    - {id: a, skill: y}\n"
+         "hooks:\n  before_step:\n    - {id: v, command: x}\n"
+         "  after_step:\n    - {id: v, command: y}\n", "used more than once"),
+        ("execution:\n  steps:\n    - {id: a, skill: y}\n"
+         "hooks:\n  before_all:\n    - {id: v, command: x}\n",
+         "id is only supported on"),
+        ("execution:\n  steps:\n    - {id: a, skill: y, max_attempts: 2,\n"
+         "       repeat_until: \"{{ hooks.validte.exit_code == 0 }}\"}\n"
+         "hooks:\n  after_step:\n    - {id: validate, command: x}\n",
+         "refers to hooks \\['validte'\\]"),
+    ])
+    def test_validation_errors(self, tmp_path, body, msg):
+        with pytest.raises(ValueError, match=msg):
+            EvalConfig.from_yaml(_write(tmp_path, "name: t\n" + body))
+
+    def test_repeat_until_errors_for_harbor(self, tmp_path):
+        from agent_eval.harbor.tasks import generate_tasks
+        (tmp_path / "cases" / "case-1").mkdir(parents=True)
+        (tmp_path / "cases" / "case-1" / "input.yaml").write_text("id: '5'\n")
+        cfgf = _write(tmp_path, """
+name: t
+execution:
+  mode: case
+  steps:
+    - {id: a, skill: s1, arguments: x, repeat_until: "{{ true }}", max_attempts: 2}
+dataset: {path: __TMP__/cases}
+""")
+        cfg = EvalConfig.from_yaml(cfgf)
+        with pytest.raises(ValueError, match="repeat_until, which is local-only"):
+            generate_tasks(cfg, cfgf, tmp_path / "tasks", "img")
+
+
+def test_hook_result_context_caps_output_and_refuses_symlinks(tmp_path):
+    from agent_eval.config import HookEntry
+    from agent_eval.hooks import (
+        _MAX_HOOK_RESULT_OUTPUT, HookResult, hook_result_context)
+
+    def _res(log):
+        return HookResult(hook=HookEntry(command="x", id="v"), phase="p",
+                          case_id="c", exit_code=3, duration_s=0.0,
+                          skipped=False, timed_out=False, log_file=log)
+
+    log = tmp_path / "h.log"
+    log.write_text("A" * _MAX_HOOK_RESULT_OUTPUT + "THE-END")
+    ctx = hook_result_context(_res(log), "s")
+    assert ctx["exit_code"] == 3 and ctx["step"] == "s"
+    assert ctx["output"].startswith("[... earlier output truncated ...]")
+    assert ctx["output"].endswith("THE-END")
+    assert len(ctx["output"]) < _MAX_HOOK_RESULT_OUTPUT + 100
+
+    secret = tmp_path / "secret.txt"
+    secret.write_text("do not leak")
+    link = tmp_path / "link.log"
+    link.symlink_to(secret)
+    assert hook_result_context(_res(link))["output"] == ""

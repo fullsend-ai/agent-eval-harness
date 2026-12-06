@@ -334,9 +334,11 @@ def _write_multi_step_case_package(config, config_path, bundled_cfg, case_dir,
             # Only blame {{ steps.* }} when the template actually uses it — a
             # plain missing input.* field is a different bug.
             hint = (
-                " {{ steps.* }} references do not round-trip to Harbor — pass "
-                "state between steps via the shared workspace filesystem instead."
-                if "steps." in (template or "") else "")
+                " {{ steps.* }} / {{ hooks.* }} references do not round-trip to "
+                "Harbor — pass state between steps via the shared workspace "
+                "filesystem instead."
+                if "steps." in (template or "") or "hooks." in (template or "")
+                else "")
             raise ValueError(
                 f"Harbor generation: step '{sid}' arguments cannot be resolved "
                 f"from input alone ({e}).{hint}") from e
@@ -417,6 +419,10 @@ def reject_local_only_steps(config: EvalConfig) -> None:
             raise ValueError(
                 f"Harbor: step '{step.id}' uses continue_from, which is "
                 "local-only — Harbor steps run as separate agent sessions.")
+        if step.repeat_until:
+            raise ValueError(
+                f"Harbor: step '{step.id}' uses repeat_until, which is "
+                "local-only — a Harbor step runs once.")
 
 
 def generate_tasks(
