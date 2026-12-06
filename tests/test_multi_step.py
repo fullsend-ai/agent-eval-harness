@@ -161,6 +161,51 @@ hooks:
         assert cfg.hooks.before_step[0].command == "echo hi"
         assert cfg.hooks.after_step[0].command == "echo bye"
 
+    def test_continue_from_parses(self, tmp_path):
+        cfg = EvalConfig.from_yaml(_write(tmp_path, """
+name: t
+execution:
+  steps:
+    - {id: a, skill: y}
+    - {id: b, prompt: fix it, continue_from: a}
+    - {id: c, prompt: again, continue_from: b}
+"""))
+        assert [s.continue_from for s in cfg.execution.steps] == ["", "a", "b"]
+
+    @pytest.mark.parametrize("body,msg", [
+        # unknown, later, and self references
+        ("execution:\n  steps:\n    - {id: a, skill: y, continue_from: nope}\n",
+         "must name an earlier step"),
+        ("execution:\n  steps:\n    - {id: a, skill: y, continue_from: b}\n"
+         "    - {id: b, skill: z}\n", "must name an earlier step"),
+        ("execution:\n  steps:\n    - {id: a, skill: y, continue_from: a}\n",
+         "must name an earlier step"),
+        ("execution:\n  steps:\n    - {id: a, skill: y}\n"
+         "    - {id: b, skill: z, continue_from: [a]}\n", "must be a step id"),
+        # a runner that cannot resume, at either end of the continue_from
+        ("runner: {type: codex}\nexecution:\n  steps:\n    - {id: a, skill: y}\n"
+         "    - {id: b, skill: z, continue_from: a}\n", "can resume a session"),
+        ("execution:\n  steps:\n    - {id: a, skill: y, runner: {type: codex}}\n"
+         "    - {id: b, skill: z, continue_from: a}\n", "step 'a' uses runner 'codex'"),
+        ("execution:\n  steps:\n    - {id: a, skill: y}\n"
+         "    - {id: b, skill: z, continue_from: a, runner: {type: codex}}\n",
+         "step 'b' uses runner 'codex'"),
+    ])
+    def test_continue_from_validation_errors(self, tmp_path, body, msg):
+        with pytest.raises(ValueError, match=msg):
+            EvalConfig.from_yaml(_write(tmp_path, "name: t\n" + body))
+
+    def test_codex_steps_without_continue_from_still_load(self, tmp_path):
+        cfg = EvalConfig.from_yaml(_write(tmp_path, """
+name: t
+runner: {type: codex}
+execution:
+  steps:
+    - {id: a, skill: y}
+    - {id: b, skill: z}
+"""))
+        assert [s.continue_from for s in cfg.execution.steps] == ["", ""]
+
 
 # ---------------------------------------------------------------------------
 # Execute
@@ -263,6 +308,137 @@ outputs:
         assert [c["target"] for c in cap] == ["strategy-refine"]  # stopped
         assert res["exit_code"] == 1
         assert res.get("aborted_at_step") == "refine"
+
+
+class _ResumeFake(_FakeRunner):
+    """Records the resume kwargs each step got; reports a session id per
+    target (``None`` for targets in ``no_session``)."""
+
+    def __init__(self, capture=None, no_session=()):
+        super().__init__(capture)
+        self.no_session = set(no_session)
+        self.cleaned = []
+
+    def execute(self, target=None, args="", workspace=None, model=None, **kw):
+        self.capture.append({"target": target, "args": args, **{
+            k: kw[k] for k in ("resume_session_id", "keep_session") if k in kw}})
+        res = _result(exit_code=0, target=target)
+        res.session_id = None if target in self.no_session else f"sess-{target}"
+        return res
+
+    def cleanup_session(self, workspace):
+        self.cleaned.append(Path(workspace))
+
+
+class _PlainFake(_FakeRunner):
+    """A runner without session support (no keep_session/resume kwargs)."""
+
+    calls = []
+
+    @classmethod
+    def from_config(cls, config, **kw):
+        return cls(capture=cls.calls)
+
+    def execute(self, target=None, args="", workspace=None, model=None,
+                settings_path=None, system_prompt=None, max_budget_usd=None,
+                timeout_s=None, extra_env=None):
+        self.capture.append({"target": target})
+        return _result(exit_code=0, target=target)
+
+
+class TestContinueFrom:
+
+    def _run(self, tmp_path, steps_yaml, runner):
+        cfg = EvalConfig.from_yaml(_write(tmp_path, f"""
+name: t
+execution:
+  mode: case
+  steps:
+{steps_yaml}
+dataset: {{path: __TMP__/cases}}
+outputs:
+  - path: output
+"""))
+        cw = tmp_path / "cases" / "case-1"
+        cw.mkdir(parents=True)
+        (cw / "input.yaml").write_text("id: '1'\n")
+        out = tmp_path / "run"
+        out.mkdir()
+        _, res = ex._run_multi_step_case(
+            runner, "case-1", cw, out, "opus", None, None, "",
+            5.0, 600, 1, 1, cfg)
+        return cw, res
+
+    def test_chain_resumes_each_named_session_and_keeps_them(self, tmp_path):
+        cap = []
+        runner = _ResumeFake(cap)
+        cw, res = self._run(tmp_path, """\
+    - {id: a, skill: s1}
+    - {id: b, skill: s2, continue_from: a}
+    - {id: c, skill: s3}
+    - {id: d, skill: s4, continue_from: b}
+""", runner)
+        assert res["exit_code"] == 0
+        assert [c.get("resume_session_id") for c in cap] == [
+            None, "sess-s1", None, "sess-s2"]
+        # every step keeps its session: c's cleanup would otherwise delete
+        # the session d still resumes
+        assert all(c["keep_session"] is True for c in cap)
+        assert runner.cleaned == [cw]   # released once, at case end
+
+    def test_no_continue_from_sends_no_resume_kwargs(self, tmp_path):
+        cap = []
+        runner = _ResumeFake(cap)
+        _, res = self._run(tmp_path, """\
+    - {id: a, skill: s1}
+    - {id: b, skill: s2}
+""", runner)
+        assert res["exit_code"] == 0
+        assert all(set(c) == {"target", "args"} for c in cap)
+        assert runner.cleaned == []
+
+    def test_other_runner_steps_get_no_resume_kwargs(self, tmp_path,
+                                                     monkeypatch):
+        cap = []
+        _PlainFake.calls = []
+        monkeypatch.setitem(ex.RUNNERS, "codex", _PlainFake)
+        _, res = self._run(tmp_path, """\
+    - {id: a, skill: s1}
+    - {id: b, skill: s2, continue_from: a}
+    - {id: c, skill: s3, runner: {type: codex}}
+""", _ResumeFake(cap))
+        assert res["exit_code"] == 0, res.get("error")
+        assert [c["target"] for c in _PlainFake.calls] == ["s3"]
+
+    def test_resumed_step_reports_only_its_own_generation_ids(self, tmp_path):
+        class _GenFake(_ResumeFake):
+            def execute(self, target=None, **kw):
+                res = super().execute(target=target, **kw)
+                # b's resumed transcript also holds a's generation
+                res.generation_ids = {"s1": ["gen-a"],
+                                      "s2": ["gen-a", "gen-b"]}[target]
+                return res
+
+        _, res = self._run(tmp_path, """\
+    - {id: a, skill: s1}
+    - {id: b, skill: s2, continue_from: a}
+""", _GenFake([]))
+        assert res["steps"]["a"]["generation_ids"] == ["gen-a"]
+        assert res["steps"]["b"]["generation_ids"] == ["gen-b"]
+        assert res["generation_ids"] == ["gen-a", "gen-b"]
+
+    def test_missing_session_id_fails_the_case_instead_of_starting_fresh(
+            self, tmp_path):
+        cap = []
+        runner = _ResumeFake(cap, no_session={"s1"})
+        cw, res = self._run(tmp_path, """\
+    - {id: a, skill: s1}
+    - {id: b, skill: s2, continue_from: a}
+""", runner)
+        assert [c["target"] for c in cap] == ["s1"]   # b never ran
+        assert res["exit_code"] == 1
+        assert "reported no session id" in res["error"]
+        assert runner.cleaned == [cw]
 
 
 # ---------------------------------------------------------------------------
@@ -406,6 +582,22 @@ dataset: {path: __TMP__/cases}
 """)
         cfg = EvalConfig.from_yaml(cfgf)
         with pytest.raises(ValueError, match="do not round-trip to Harbor"):
+            generate_tasks(cfg, cfgf, tmp_path / "tasks", "img")
+
+    def test_continue_from_errors_for_harbor(self, tmp_path):
+        from agent_eval.harbor.tasks import generate_tasks
+        self._case(tmp_path)
+        cfgf = _write(tmp_path, """
+name: t
+execution:
+  mode: case
+  steps:
+    - {id: a, skill: s1, arguments: x}
+    - {id: b, skill: s2, arguments: y, continue_from: a}
+dataset: {path: __TMP__/cases}
+""")
+        cfg = EvalConfig.from_yaml(cfgf)
+        with pytest.raises(ValueError, match="continue_from, which is local-only"):
             generate_tasks(cfg, cfgf, tmp_path / "tasks", "img")
 
 

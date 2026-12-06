@@ -326,6 +326,10 @@ def _write_multi_step_case_package(config, config_path, bundled_cfg, case_dir,
     raw_judges = bundled_cfg.get("judges") or []
     for step in steps:
         sid = step.id
+        if step.continue_from:
+            raise ValueError(
+                f"Harbor generation: step '{sid}' uses continue_from, which is "
+                "local-only — Harbor steps run as separate agent sessions.")
         is_skill = bool(step.skill and step.skill.strip())
         template = step.arguments if is_skill else step.prompt
         try:

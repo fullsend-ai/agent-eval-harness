@@ -42,6 +42,9 @@ class RunResult:
     providers: Optional[dict] = None
     error_class: Optional[str] = None
     budget: Optional[dict] = None
+    # Agent session id, for runners that can resume it in a later step
+    # (``execution.steps[].continue_from``). Not persisted to run_result.json.
+    session_id: Optional[str] = None
 
     def to_case_result(self) -> dict:
         """The per-case ``run_result.json`` payload, serialized identically

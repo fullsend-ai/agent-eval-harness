@@ -851,6 +851,13 @@ class ExecutionConfig:
                 raise ValueError(
                     f"execution.steps: step ids must be unique, got {ids}."
                 )
+            for si, step in enumerate(self.steps):
+                target = getattr(step, "continue_from", "")
+                if target and target not in ids[:si]:
+                    raise ValueError(
+                        f"execution.steps: step '{step.id}': continue_from "
+                        f"'{target}' must name an earlier step "
+                        f"(earlier steps: {ids[:si]}).")
 
     def resolved_steps(self) -> list:
         """The pipeline as an explicit step list — one code path for the executor.
@@ -923,6 +930,10 @@ class RunnerConfig:
 RUNNER_TYPES = frozenset({
     "claude-code", "cli", "codex", "cursor", "fullsend", "responses-api",
 })
+
+# Runner types that can resume an earlier step's session
+# (``execution.steps[].continue_from``).
+RESUMABLE_RUNNER_TYPES = frozenset({"claude-code"})
 
 
 def _parse_runner_config(runner_raw, *, context="runner", reject_fullsend=None):
@@ -1029,6 +1040,10 @@ class StepConfig:
     max_budget_usd: Optional[float] = None
     runner: Optional[RunnerConfig] = None
     on_failure: str = "fail"  # "fail" (abort remaining steps) | "continue"
+    # id of an earlier step whose agent session this step resumes (the
+    # step's prompt/arguments become the next user turn) instead of
+    # starting a fresh conversation. Runner must be in RESUMABLE_RUNNER_TYPES.
+    continue_from: str = ""
 
     def __post_init__(self):
         if self.on_failure not in ("fail", "continue"):
@@ -2386,6 +2401,10 @@ class EvalConfig:
                 raise ValueError(
                     f"execution.steps[{i}].max_budget_usd must be a "
                     "non-negative number")
+            continue_from = s.get("continue_from") or ""
+            if not isinstance(continue_from, str):
+                raise ValueError(
+                    f"execution.steps[{i}].continue_from must be a step id")
             step = StepConfig(
                 id=s.get("id", "") or "",
                 name=s.get("name", "") or "",
@@ -2397,6 +2416,7 @@ class EvalConfig:
                 max_budget_usd=step_budget,
                 runner=step_runner,
                 on_failure=s.get("on_failure", "fail"),
+                continue_from=continue_from,
             )
             if not ((step.skill and step.skill.strip())
                     or (step.prompt and step.prompt.strip())):
@@ -3048,6 +3068,21 @@ class EvalConfig:
                     f"runner.type '{runner.type}' does not support "
                     "workspace_mode: repo because repository answer-key "
                     "protections cannot be enforced")
+
+        # A resumed session must be resumed by the runner that created it, so
+        # both ends of a continue_from need a runner that can resume.
+        steps_by_id = {s.id: s for s in config.execution.steps}
+        for step in config.execution.steps:
+            if not step.continue_from:
+                continue
+            for end in (step, steps_by_id[step.continue_from]):
+                rtype = (end.runner or config.runner).type
+                if rtype not in RESUMABLE_RUNNER_TYPES:
+                    raise ValueError(
+                        f"execution.steps: step '{step.id}': continue_from "
+                        f"needs a runner that can resume a session "
+                        f"({sorted(RESUMABLE_RUNNER_TYPES)}); step "
+                        f"'{end.id}' uses runner '{rtype}'.")
 
         # Fail fast on a judge model that cannot be routed to a provider backend.
         # Only statically-known models are checked (`models.judge` and per-judge

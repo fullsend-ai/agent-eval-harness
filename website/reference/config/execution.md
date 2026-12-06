@@ -168,11 +168,38 @@ execution:
 | `env` | Merged over `execution.env` (step wins); `$VAR` resolved from the caller. |
 | `timeout`, `max_budget_usd`, `runner` | Optional per-step overrides; fall back to the `execution`/top-level defaults. |
 | `on_failure` | `fail` (default — abort the remaining steps) or `continue`. |
+| `continue_from` | Id of an earlier step whose agent session this step resumes (see below). `claude-code` runner only. |
 
 **State passes through the shared workspace.** Every step runs in the same per-case
 working directory, so files written by one step are visible to the next — the same model
 [Harbor](../../guides/harbor.md) uses. Steps start a **fresh agent conversation** (no
-carried context).
+carried context) unless they set `continue_from`.
+
+**Continuing an earlier step's session.** `continue_from: <id>` resumes that step's agent
+session instead of starting a new one: the step's `prompt`/`arguments` become the next user
+turn, and the agent keeps everything the earlier step saw and did — its tool calls and
+reasoning, not just its final message. Use it for a correction or nudge step that should
+act like the same agent being told to try again:
+
+```yaml
+execution:
+  mode: case
+  steps:
+    - id: analyze
+      skill: my-skill
+      arguments: "{{ input.ticket }}"
+    - id: fix
+      continue_from: analyze
+      prompt: "The validator rejected your output; see validation.log. Fix it."
+```
+
+- `continue_from` must name an **earlier** step. Chains work: a step may continue a step
+  that itself continued another.
+- Both steps must run on a runner that can resume a session — currently `claude-code`.
+  Any other runner (`runner.type`, a step's `runner:` override, or `--agent`) is rejected.
+- If the earlier step left no session to resume (it crashed before the agent started),
+  the case fails rather than silently starting fresh.
+- Each step's metrics (cost, turns, tokens) count only that step's own turns.
 
 **Referencing an earlier step.** A step's `arguments`/`prompt` may use a `{{ steps.<id> }}`
 namespace in addition to `{{ input }}`:
@@ -200,10 +227,11 @@ judges:
 
 !!! note "Harbor round-trip"
     `execution.steps` generates a schema 1.4 `[[steps]]` Harbor task (one verifier per
-    step; whole-case judges run on the final step). Two things are **local-only**:
-    `after_step` hooks, and `{{ steps.<id> }}` argument references — on Harbor, steps share
-    state through the filesystem, so pass data between them via files rather than
-    `{{ steps.output }}` (a `{{ steps.* }}` reference fails Harbor task generation).
+    step; whole-case judges run on the final step). Three things are **local-only**:
+    `after_step` hooks, `continue_from`, and `{{ steps.<id> }}` argument references — on
+    Harbor, steps share state through the filesystem, so pass data between them via files
+    rather than `{{ steps.output }}` (a `{{ steps.* }}` reference or a `continue_from` fails
+    Harbor task generation).
 
 ## Injecting environment variables
 
