@@ -2401,8 +2401,12 @@ class EvalConfig:
                 raise ValueError(
                     f"execution.steps[{i}].max_budget_usd must be a "
                     "non-negative number")
-            continue_from = s.get("continue_from") or ""
-            if not isinstance(continue_from, str):
+            # Only an absent key (or null) means "unset": `false`, `0` or `[]`
+            # must not silently turn a resuming step into a fresh one.
+            continue_from = s.get("continue_from")
+            if continue_from is None:
+                continue_from = ""
+            elif not isinstance(continue_from, str) or not continue_from.strip():
                 raise ValueError(
                     f"execution.steps[{i}].continue_from must be a step id")
             step = StepConfig(

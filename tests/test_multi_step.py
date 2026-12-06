@@ -182,6 +182,15 @@ execution:
          "must name an earlier step"),
         ("execution:\n  steps:\n    - {id: a, skill: y}\n"
          "    - {id: b, skill: z, continue_from: [a]}\n", "must be a step id"),
+        # falsy non-strings are rejected, not read as "unset"
+        ("execution:\n  steps:\n    - {id: a, skill: y}\n"
+         "    - {id: b, skill: z, continue_from: false}\n", "must be a step id"),
+        ("execution:\n  steps:\n    - {id: a, skill: y}\n"
+         "    - {id: b, skill: z, continue_from: 0}\n", "must be a step id"),
+        ("execution:\n  steps:\n    - {id: a, skill: y}\n"
+         "    - {id: b, skill: z, continue_from: []}\n", "must be a step id"),
+        ("execution:\n  steps:\n    - {id: a, skill: y}\n"
+         "    - {id: b, skill: z, continue_from: ''}\n", "must be a step id"),
         # a runner that cannot resume, at either end of the continue_from
         ("runner: {type: codex}\nexecution:\n  steps:\n    - {id: a, skill: y}\n"
          "    - {id: b, skill: z, continue_from: a}\n", "can resume a session"),
@@ -194,6 +203,16 @@ execution:
     def test_continue_from_validation_errors(self, tmp_path, body, msg):
         with pytest.raises(ValueError, match=msg):
             EvalConfig.from_yaml(_write(tmp_path, "name: t\n" + body))
+
+    def test_null_continue_from_means_unset(self, tmp_path):
+        cfg = EvalConfig.from_yaml(_write(tmp_path, """
+name: t
+execution:
+  steps:
+    - {id: a, skill: y}
+    - {id: b, skill: z, continue_from: null}
+"""))
+        assert cfg.execution.steps[1].continue_from == ""
 
     def test_codex_steps_without_continue_from_still_load(self, tmp_path):
         cfg = EvalConfig.from_yaml(_write(tmp_path, """
