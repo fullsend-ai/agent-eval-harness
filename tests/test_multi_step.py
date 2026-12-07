@@ -1139,6 +1139,13 @@ hooks:
          "positive integer"),
         ("execution:\n  steps:\n    - {id: a, skill: y, repeat_until: x, max_attempts: true}\n",
          "positive integer"),
+        # falsy non-strings are rejected, not read as "unset"
+        ("execution:\n  steps:\n    - {id: a, skill: y, repeat_until: false, max_attempts: 2}\n",
+         "must be a template string"),
+        ("execution:\n  steps:\n    - {id: a, skill: y, repeat_until: 0, max_attempts: 2}\n",
+         "must be a template string"),
+        ("execution:\n  steps:\n    - {id: a, skill: y, repeat_until: '', max_attempts: 2}\n",
+         "must be a template string"),
         ("execution:\n  steps:\n    - {id: a, skill: y}\n"
          "hooks:\n  after_step:\n    - {id: my-hook, command: x}\n",
          "must be an identifier"),

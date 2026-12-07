@@ -2428,9 +2428,12 @@ class EvalConfig:
             elif not isinstance(continue_from, str) or not continue_from.strip():
                 raise ValueError(
                     f"execution.steps[{i}].continue_from must be a step id")
-            repeat_until = s.get("repeat_until") or ""
+            # As with continue_from: only an absent key (or null) is unset.
+            repeat_until = s.get("repeat_until")
             max_attempts = s.get("max_attempts")
-            if not isinstance(repeat_until, str):
+            if repeat_until is None:
+                repeat_until = ""
+            elif not isinstance(repeat_until, str) or not repeat_until.strip():
                 raise ValueError(
                     f"execution.steps[{i}].repeat_until must be a template "
                     "string, e.g. \"{{ hooks.validate.exit_code == 0 }}\"")
