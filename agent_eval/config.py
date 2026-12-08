@@ -3072,6 +3072,12 @@ class EvalConfig:
                         raise ValueError(
                             f"hooks.{phase}: id must be an identifier "
                             f"(letters, digits, _), got {hook_id!r}")
+                    # Jinja looks up attributes before keys, so hooks.items
+                    # would be dict.items, not the hook named "items".
+                    if hasattr(dict, hook_id):
+                        raise ValueError(
+                            f"hooks.{phase}: id {hook_id!r} is reserved (it "
+                            "names a dict method); choose another id")
                     if hook_id in hook_ids:
                         raise ValueError(
                             f"hooks: id '{hook_id}' is used more than once")

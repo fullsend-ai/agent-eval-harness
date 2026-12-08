@@ -1178,6 +1178,13 @@ hooks:
         ("execution:\n  steps:\n    - {id: a, skill: y}\n"
          "hooks:\n  before_all:\n    - {id: v, command: x}\n",
          "id is only supported on"),
+        # dict method names would resolve to the method in hooks.<id>
+        ("execution:\n  steps:\n    - {id: a, skill: y}\n"
+         "hooks:\n  after_step:\n    - {id: items, command: x}\n",
+         "'items' is reserved"),
+        ("execution:\n  steps:\n    - {id: a, skill: y}\n"
+         "hooks:\n  before_step:\n    - {id: get, command: x}\n",
+         "'get' is reserved"),
         ("execution:\n  steps:\n    - {id: a, skill: y, max_attempts: 2,\n"
          "       repeat_until: \"{{ hooks.validte.exit_code == 0 }}\"}\n"
          "hooks:\n  after_step:\n    - {id: validate, command: x}\n",
