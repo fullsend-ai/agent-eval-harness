@@ -82,6 +82,9 @@ The exceptions are `runner.type: cursor` and `runner.type: fullsend`, which are
 agent and EvalHub rejects a cursor config at load; fullsend has no Harbor or
 EvalHub equivalent. Use `claude-code` or `codex` for Harbor/EvalHub.
 
+The multi-step options `continue_from` and `repeat_until`, and `{{ hooks.<id> }}`
+references, are local-only as well: Harbor rejects them.
+
 ## Task packages (Harbor path)
 
 `/eval-dataset` generates self-contained Harbor task packages (via `agent_eval.harbor.tasks`):

@@ -23,6 +23,10 @@ OpenAI-compatible endpoint — is a separate axis, chosen by the model ids in
     fullsend has no Harbor or EvalHub equivalent either. Use `claude-code` or
     `codex` on those backends.
 
+    The multi-step options `continue_from` and `repeat_until`, and
+    `{{ hooks.<id> }}` references, are local-only as well: Harbor rejects them (see
+    [Multi-step pipelines](../reference/config/execution.md#multi-step-pipelines)).
+
 ## The three backends
 
 | Backend | Where cases run | Judging | Invocation |

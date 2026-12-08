@@ -55,7 +55,7 @@ Each entry in a phase list is a mapping:
 | `description` | string | `""` | Label shown in logs (falls back to the command's first line) |
 | `on_failure` | `fail` \| `continue` | `fail` (`continue` for `after_each`) | `fail` stops the scope the phase belongs to — the **run** for `before_all`, the **case** for `before_each`/`after_each`; `continue` logs and proceeds |
 | `condition` | string | `""` | Guard command; the hook runs only if it exits `0` |
-| `id` | identifier | `""` | Names the hook's latest result for multi-step templates (`{{ hooks.<id> }}`, see [below](#hook-results-in-step-templates)). Only on `before_each`, `before_step` and `after_step`; unique across them |
+| `id` | identifier | `""` | Names the hook's latest result for multi-step templates (`{{ hooks.<id> }}`, see [below](#hook-results-in-step-templates)). Only on `before_each`, `before_step` and `after_step`; unique across them, and not a dict method name (`items`, `get`, …). An invalid `id` fails at config load |
 
 ```yaml title="eval.yaml"
 hooks:
