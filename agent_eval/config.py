@@ -714,6 +714,11 @@ class HooksConfig:
     before_report: list = field(default_factory=list)
 
 
+# Hook phases whose named results reach step templates ({{ hooks.<id> }}):
+# the ones that run inside a case before a later step renders.
+HOOK_RESULT_PHASES = ("before_each", "before_step", "after_step")
+
+
 @dataclass
 class ExecutionConfig:
     """How the eval target is invoked against test cases.
@@ -937,19 +942,6 @@ RUNNER_TYPES = frozenset({
 # (``execution.steps[].continue_from``).
 RESUMABLE_RUNNER_TYPES = frozenset({"claude-code"})
 
-# Hook phases whose named results reach step templates ({{ hooks.<id> }}):
-# the ones that run inside a case before a later step renders.
-HOOK_RESULT_PHASES = ("before_each", "before_step", "after_step")
-
-_HOOK_REF_RE = re.compile(
-    r"""\bhooks\s*(?:\.\s*([A-Za-z_]\w*)|\[\s*['"]([A-Za-z_]\w*)['"]\s*\])""")
-
-
-def repeat_until_hook_ids(step) -> set:
-    """The hook ids a step's ``repeat_until`` refers to (``hooks.<id>`` or
-    ``hooks['<id>']``)."""
-    return {a or b for a, b in _HOOK_REF_RE.findall(step.repeat_until or "")}
-
 
 def _parse_runner_config(runner_raw, *, context="runner", reject_fullsend=None):
     """Parse a runner block into a RunnerConfig with validation.
@@ -1075,6 +1067,16 @@ class StepConfig:
             raise ValueError(
                 f"execution.steps: step '{self.id}': skill and prompt are "
                 "mutually exclusive.")
+
+
+_HOOK_REF_RE = re.compile(
+    r"""\bhooks\s*(?:\.\s*([A-Za-z_]\w*)|\[\s*['"]([A-Za-z_]\w*)['"]\s*\])""")
+
+
+def repeat_until_hook_ids(step) -> set:
+    """The hook ids a step's ``repeat_until`` refers to (``hooks.<id>`` or
+    ``hooks['<id>']``)."""
+    return {a or b for a, b in _HOOK_REF_RE.findall(step.repeat_until or "")}
 
 
 @dataclass
