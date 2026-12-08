@@ -51,6 +51,35 @@ def test_agent_override_honors_codex_config_guards(tmp_path):
     assert "does not support inputs.tools" in result.stderr
 
 
+def test_agent_override_honors_continue_from_guard(tmp_path):
+    # EvalConfig.load rejects continue_from on a runner that cannot resume a
+    # session; an --agent codex override must not slip past it either.
+    project = tmp_path / "project"
+    (project / "cases").mkdir(parents=True)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (project / "eval.yaml").write_text(yaml.safe_dump({
+        "name": "t",
+        "execution": {"steps": [
+            {"id": "a", "skill": "s"},
+            {"id": "b", "prompt": "fix it", "continue_from": "a"},
+        ]},
+        "runner": {"type": "claude-code"},
+        "dataset": {"path": "cases", "schema": "x"},
+    }))
+
+    result = _run_script("execute.py", [
+        "--workspace", str(workspace),
+        "--output", str(tmp_path / "out"),
+        "--config", str(project / "eval.yaml"),
+        "--agent", "codex",
+        "--model", "fake-model",
+    ], cwd=project)
+
+    assert result.returncode == 1
+    assert "cannot resume a session" in result.stderr
+
+
 @pytest.fixture
 def hook_eval_project(tmp_path):
     """Set up a minimal eval project with hooks at every lifecycle phase."""

@@ -543,8 +543,8 @@ from agent_eval.providers.reconcile import (  # noqa: E402
 from agent_eval.hooks import (  # noqa: E402 — after the early pidfile write
     HookError, build_hook_env, collect_hook_outputs,
     collect_hook_outputs_with_source, describe_hook_failure,
-    effective_on_failure, hook_failed, hook_output_path, hook_results_record,
-    run_hooks, run_hooks_safe, save_hook_data,
+    effective_on_failure, hook_failed, hook_output_path, hook_result_context,
+    hook_results_record, run_hooks, run_hooks_safe, save_hook_data,
 )
 
 GIT_BIN = shutil.which("git")
@@ -751,7 +751,7 @@ def main():
     _RECONCILE_OPTS.update(strict_cost=args.strict_cost, strict_routing=args.strict_routing,
                            allow_estimate=args.allow_estimate)
 
-    from agent_eval.config import EvalConfig
+    from agent_eval.config import RESUMABLE_RUNNER_TYPES, EvalConfig
     from agent_eval.run_location import RunLocationError, resolve_run_dir
     config = EvalConfig.from_yaml(args.config)
 
@@ -849,6 +849,17 @@ def main():
                   "repo because repository answer-key protections cannot "
                   "be enforced", file=sys.stderr)
             sys.exit(1)
+    # Same for continue_from: a step on the default runner that resumes, or
+    # is resumed, needs a runner that can resume a session.
+    steps_by_id = {s.id: s for s in config.execution.steps}
+    if agent not in RESUMABLE_RUNNER_TYPES and any(
+            not end.runner
+            for s in config.execution.steps if s.continue_from
+            for end in (s, steps_by_id[s.continue_from])):
+        print(f"ERROR: runner '{agent}' cannot resume a session, which "
+              "execution.steps[].continue_from needs; use "
+              f"{sorted(RESUMABLE_RUNNER_TYPES)}", file=sys.stderr)
+        sys.exit(1)
     runner_cls = RUNNERS[agent]
 
     # Provider plan (spec 014): built iff the effective skill model is an
@@ -997,12 +1008,13 @@ def main():
             session.close()
 
 
-def _resolve_arguments(template, case_data, steps=None):
+def _resolve_arguments(template, case_data, steps=None, hooks=None):
     """Resolve {field} or {{ field }} placeholders from case input data.
 
     ``steps`` (optional) binds the ``{{ steps.<id>.* }}`` namespace for
     multi-step execution — the accumulated results of earlier steps in the
-    same case (Jinja2 syntax only).
+    same case (Jinja2 syntax only). ``hooks`` binds ``{{ hooks.<id>.* }}`` —
+    the latest result of each named hook in the case.
 
     Supports two template syntaxes:
     - Simple: {field} or {field?} for optional fields
@@ -1040,8 +1052,9 @@ def _resolve_arguments(template, case_data, steps=None):
             # Genuinely optional fields should use {{ input.get('x', '') }}
             # or the `| default('')` filter.
             jinja_template = Template(template, undefined=StrictUndefined)
-            # Render with input.* (and steps.* for multi-step) namespaces.
-            result = jinja_template.render(input=case_data, steps=steps or {})
+            # Render with input.* (and steps.*/hooks.* for multi-step).
+            result = jinja_template.render(input=case_data, steps=steps or {},
+                                           hooks=hooks or {})
             return result.strip()
         except UndefinedError as e:
             raise ValueError(
@@ -1897,6 +1910,53 @@ def _run_single_case(runner, skill_name, case_id, case_ws, output_dir,
     return case_id, case_result
 
 
+def _repeat_until_met(step, case_data, steps_ctx, hooks_ctx):
+    """Render a step's ``repeat_until`` (Jinja, same namespaces as its prompt).
+
+    A named hook that has not run yet (the validator has not produced a
+    result) means "not done". Any other undefined value — a misspelled
+    field such as ``hooks.validate.exit_cod`` — is an error, not a silent
+    "not done" that would spend every attempt. Anything that renders other
+    than True/False is an error too.
+    """
+    from jinja2 import StrictUndefined, Template, UndefinedError
+
+    from agent_eval.config import repeat_until_hook_ids
+    try:
+        rendered = Template(step.repeat_until, undefined=StrictUndefined).render(
+            input=case_data, steps=steps_ctx, hooks=hooks_ctx).strip()
+    except UndefinedError as e:
+        if any(h not in hooks_ctx for h in repeat_until_hook_ids(step)):
+            return False
+        raise ValueError(
+            f"step '{step.id}': repeat_until refers to an undefined value "
+            f"({e})") from e
+    if rendered not in ("True", "False"):
+        raise ValueError(
+            f"step '{step.id}': repeat_until must render True or False, "
+            f"got {rendered[:80]!r}")
+    return rendered == "True"
+
+
+def _merge_attempt_metrics(attempts):
+    """One step-metrics entry for a repeated step: usage summed over its
+    attempts, exit code and cost provenance from the last attempt."""
+    merged = _aggregate_step_metrics(dict(enumerate(attempts)))
+    last = attempts[-1]
+    merged["exit_code"] = last["exit_code"]
+    for k in ("cost_source", "error_class", "budget"):
+        merged[k] = last.get(k)
+    return merged
+
+
+def _record_hook_results(hooks_ctx, results, step_id=""):
+    """Keep each named hook's latest result for ``{{ hooks.<id> }}``. A run
+    skipped by its ``condition`` keeps the previous result."""
+    for r in results or []:
+        if getattr(r.hook, "id", "") and not r.skipped:
+            hooks_ctx[r.hook.id] = hook_result_context(r, step_id)
+
+
 def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
                          mlflow_experiment, mlflow_tracking_uri, system_prompt,
                          max_budget, timeout_s, total_cases, index, config,
@@ -1943,6 +2003,13 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
     last_result = None
     error_msg = ""
     aborted_at = None
+    # continue_from: every step keeps its session on disk (one runner's
+    # cleanup clears the whole workspace's sessions, so a later fresh step
+    # would delete one still to be resumed); the case releases them at the end.
+    resuming = any(s.continue_from for s in steps)
+    session_ids = {}
+    session_runners = []
+    hooks_ctx = {}      # {{ hooks.<id> }}: latest result of each named hook
 
     try:
         if has_hooks:
@@ -1961,6 +2028,7 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
                           cwd=case_ws, log_dir=log_dir,
                           phase_name="before_each", case_id=case_id,
                           results=hook_results.setdefault("before_each", []))
+                _record_hook_results(hooks_ctx, hook_results["before_each"])
             case_outputs = collect_hook_outputs(
                 case_ws,
                 trusted_path=hook_output_path(log_dir, "before_each", case_id))
@@ -1971,12 +2039,62 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
             merged_hook_data = {**(global_hook_outputs or {}).get("data", {}),
                                 **case_outputs.get("data", {})}
 
-        for si, step in enumerate(steps, 1):
+        # A while, not a for: a repeat_until step stays on the same index
+        # for each attempt. `attempt` counts the current step's agent runs.
+        si, attempt, attempt_metrics = 1, 0, []
+        while si <= len(steps):
+            step = steps[si - 1]
             step_id = step.id or f"step-{si}"
+            if step.repeat_until:
+                # Checked before every attempt: a step whose condition already
+                # holds runs 0 times; one still failing after max_attempts fails.
+                met = _repeat_until_met(step, case_data, steps_ctx, hooks_ctx)
+                if met or attempt >= step.max_attempts:
+                    m = step_metrics.get(step_id) or {
+                        "exit_code": 0, "duration_s": 0.0, "token_usage": None,
+                        "cost_usd": None, "num_turns": None,
+                        "per_model_usage": None, "per_model_turns": None,
+                        "permission_denials": [], "message_ids": [],
+                        "generation_ids": []}
+                    m["attempts"] = attempt
+                    m["repeat_until_met"] = met
+                    if not met:
+                        m["exit_code"] = m["exit_code"] or 1
+                        m["error"] = (f"repeat_until still false after "
+                                      f"{attempt} attempt(s)")
+                    step_metrics[step_id] = m
+                    if attempt == 0:
+                        # Scoring builds step records from these dirs, so a
+                        # `step:` judge on a step that never ran must find an
+                        # empty one, not fall back to the whole case.
+                        (case_output / "steps" / step_id).mkdir(
+                            parents=True, exist_ok=True)
+                    if attempt == 0 and step.continue_from in session_ids:
+                        # Ran 0 times: the conversation is unchanged, so a
+                        # later step continuing from this one resumes it.
+                        session_ids[step_id] = session_ids[step.continue_from]
+                    steps_ctx.setdefault(step_id, {
+                        "output": "", "exit_code": 0,
+                        "files": _list_step_output_files(case_ws, config)})
+                    steps_ctx[step_id]["exit_code"] = m["exit_code"]
+                    print(f"    → {case_id} step {step_id}: "
+                          f"{'OK' if met else 'FAIL'} (repeat_until "
+                          f"{'met' if met else 'not met'} after {attempt} "
+                          f"attempt(s))", file=sys.stderr)
+                    si, attempt, attempt_metrics = si + 1, 0, []
+                    if not met and step.on_failure == "fail":
+                        aborted_at = step_id
+                        break
+                    continue
+                attempt += 1
+            # Hook phase/log names: a step's 2nd+ attempt gets a `.<n>` suffix
+            # so it does not overwrite the earlier attempt's hook logs.
+            phase_id = step_id if attempt <= 1 else f"{step_id}.{attempt}"
             is_skill = bool(step.skill and step.skill.strip())
             template = step.arguments if is_skill else step.prompt
             step_target = step.skill if is_skill else None
-            resolved = (_resolve_arguments(template, case_data, steps=steps_ctx)
+            resolved = (_resolve_arguments(template, case_data, steps=steps_ctx,
+                                           hooks=hooks_ctx)
                         if template else "")
 
             step_env = dict(base_env)
@@ -2018,23 +2136,47 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
             step_hook_env = None
             if case_hook_env is not None:
                 step_hook_env = {**case_hook_env, "STEP_ID": step_id,
-                                 "STEP_INDEX": str(si)}
+                                 "STEP_INDEX": str(si),
+                                 "STEP_ATTEMPT": str(max(attempt, 1))}
                 step_hook_env.update(
                     {k: str(v) for k, v in step_env.items() if v is not None})
 
             # Log the step target/id only — the resolved args may embed
             # $VAR-expanded secrets or prior-step model output (CWE-532).
             print(f"  [{index}/{total_cases}] {case_id} · step {si}/{len(steps)} "
-                  f"({step_id}): {'/' + step_target if step_target else 'prompt'}",
+                  f"({step_id}): {'/' + step_target if step_target else 'prompt'}"
+                  + (f" · attempt {attempt}/{step.max_attempts}"
+                     if step.repeat_until else ""),
                   file=sys.stderr)
+
+            resume_kwargs = {}
+            # Only a runner that can resume keeps sessions (config validation
+            # guarantees both ends of every continue_from are such a runner);
+            # other steps in the case run exactly as without continue_from.
+            if resuming and hasattr(step_runner, "cleanup_session"):
+                resume_kwargs["keep_session"] = True
+                if step_runner not in session_runners:
+                    session_runners.append(step_runner)
+            if step.continue_from:
+                # A repeated step's later attempts continue its own session —
+                # or the original one if an earlier attempt never started one.
+                source = step_id if attempt > 1 else step.continue_from
+                resume_id = (session_ids.get(source)
+                             or session_ids.get(step.continue_from))
+                if not resume_id:
+                    raise RuntimeError(
+                        f"step '{step_id}': cannot continue_from "
+                        f"'{source}' — that step reported no session id")
+                resume_kwargs["resume_session_id"] = resume_id
 
             step_result = None
             try:
                 if step_hook_env is not None and config.hooks.before_step:
-                    run_hooks(config.hooks.before_step, env=step_hook_env,
-                              cwd=case_ws, log_dir=log_dir,
-                              phase_name=f"before_step:{step_id}",
-                              case_id=case_id)
+                    _record_hook_results(hooks_ctx, run_hooks(
+                        config.hooks.before_step, env=step_hook_env,
+                        cwd=case_ws, log_dir=log_dir,
+                        phase_name=f"before_step:{phase_id}",
+                        case_id=case_id), step_id)
                     # Runs between agent turns, so `case_ws` is no longer
                     # harness-only. The cwd fallback stays for hooks that
                     # predate HOOK_OUTPUT_ENV — but what it yields goes into
@@ -2042,7 +2184,7 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
                     # from the path the agent cannot write.
                     hout, src = collect_hook_outputs_with_source(
                         case_ws, trusted_path=hook_output_path(
-                            log_dir, f"before_step:{step_id}", case_id))
+                            log_dir, f"before_step:{phase_id}", case_id))
                     if hout.get("env") and src == "trusted":
                         step_env.update(
                             {k: str(v) for k, v in hout["env"].items()})
@@ -2067,26 +2209,44 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
                     max_budget_usd=step_budget,
                     timeout_s=step_timeout,
                     extra_env=step_env or None,
+                    **resume_kwargs,
                 ))
             finally:
                 if step_hook_env is not None and config.hooks.after_step:
                     ec = (str(step_result.exit_code)
                           if step_result is not None else "1")
-                    run_hooks_safe(
+                    _record_hook_results(hooks_ctx, run_hooks_safe(
                         config.hooks.after_step,
                         env={**step_hook_env, "STEP_EXIT_CODE": ec},
                         cwd=case_ws, log_dir=log_dir,
-                        phase_name=f"after_step:{step_id}", case_id=case_id)
+                        phase_name=f"after_step:{phase_id}", case_id=case_id),
+                        step_id)
 
             last_result = step_result
+            if step_result.session_id:
+                session_ids[step_id] = step_result.session_id
+            if step.continue_from and step_result.generation_ids:
+                # The resumed session's transcript also holds the earlier
+                # steps' generations; keep only this step's own.
+                earlier = {i for m in step_metrics.values()
+                           for i in (m.get("generation_ids") or [])}
+                step_result.generation_ids = [
+                    i for i in step_result.generation_ids if i not in earlier]
             step_dir = case_output / "steps" / step_id
             step_dir.mkdir(parents=True, exist_ok=True)
-            if step_result.stdout:
-                (step_dir / "stdout.log").write_text(step_result.stdout)
-            if step_result.stderr:
-                (step_dir / "stderr.log").write_text(step_result.stderr)
+            # A repeated step's logs hold every attempt, in order, so a
+            # `step:` judge sees the whole correction sequence.
+            for name, text in (("stdout.log", step_result.stdout),
+                               ("stderr.log", step_result.stderr)):
+                if not text:
+                    continue
+                if attempt > 1:
+                    with open(step_dir / name, "a") as fh:
+                        fh.write("\n" + text)
+                else:
+                    (step_dir / name).write_text(text)
 
-            step_metrics[step_id] = {
+            metrics = {
                 "exit_code": step_result.exit_code,
                 "duration_s": round(step_result.duration_s, 1),
                 "token_usage": step_result.token_usage,
@@ -2101,6 +2261,11 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
                 "error_class": step_result.error_class,
                 "budget": step_result.budget,
             }
+            if step.repeat_until:
+                attempt_metrics.append(metrics)
+                metrics = _merge_attempt_metrics(attempt_metrics)
+                metrics["attempts"] = attempt
+            step_metrics[step_id] = metrics
             steps_ctx[step_id] = {
                 "output": _extract_last_assistant_text(step_result.stdout),
                 "exit_code": step_result.exit_code,
@@ -2115,11 +2280,17 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
             if step_result.exit_code != 0 and step.on_failure == "fail":
                 aborted_at = step_id
                 break
+            if not step.repeat_until:
+                si += 1
 
     except Exception as exc:
         print(f"    → {case_id}: ERROR ({exc})", file=sys.stderr)
         error_msg = str(exc)
     finally:
+        for kept in session_runners:
+            cleanup = getattr(kept, "cleanup_session", None)
+            if cleanup is not None:
+                cleanup(case_ws)
         if has_hooks and config.hooks.after_each and case_hook_env is not None:
             hook_results["after_each"] = run_hooks_safe(
                 config.hooks.after_each, env=case_hook_env,
@@ -2128,7 +2299,9 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
             merged_hook_data = _merge_after_each_outputs(
                 case_ws, merged_hook_data, log_dir, case_id)
 
-    if last_result is None:
+    # No agent ran and nothing went wrong: every step was a repeat_until
+    # step whose condition already held. That is a result, not a crash.
+    if last_result is None and (error_msg or not step_metrics):
         save_hook_data(case_output, merged_hook_data)
         failed = {
             "exit_code": 1, "duration_s": 0, "token_usage": None,
@@ -2149,10 +2322,10 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
     # Whole-case stdout/stderr = the final step (for collect.py + default judges).
     ws_output = case_ws / "output"
     ws_output.mkdir(parents=True, exist_ok=True)
-    if last_result.stdout:
+    if last_result is not None and last_result.stdout:
         (ws_output / "stdout.log").write_text(last_result.stdout)
         (case_output / "stdout.log").write_text(last_result.stdout)
-    if last_result.stderr:
+    if last_result is not None and last_result.stderr:
         (ws_output / "stderr.log").write_text(last_result.stderr)
         (case_output / "stderr.log").write_text(last_result.stderr)
 

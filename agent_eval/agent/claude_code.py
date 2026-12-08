@@ -331,7 +331,13 @@ class ClaudeCodeRunner(EvalRunner):
         max_budget_usd: float = 5.0,
         timeout_s: int = 600,
         extra_env: Optional[dict] = None,
+        resume_session_id: Optional[str] = None,
+        keep_session: bool = False,
     ) -> RunResult:
+        """``resume_session_id`` continues that session instead of starting a
+        new one. ``keep_session`` leaves the workspace's session directory in
+        place after the run so a later step can resume it; the caller then
+        owns cleanup (``cleanup_session``)."""
         plan = self._plan
         cmd = [
             "claude",
@@ -342,6 +348,8 @@ class ClaudeCodeRunner(EvalRunner):
             # survive long enough for the SubagentStop hook to copy them.
             # The session directory is cleaned up post-run (see below).
         ]
+        if resume_session_id:
+            cmd.extend(["--resume", resume_session_id])
         cap_flag = _cli_budget_flag(max_budget_usd, plan)
         if cap_flag is not None:
             cmd.extend(["--max-budget-usd", cap_flag])
@@ -578,6 +586,7 @@ class ClaudeCodeRunner(EvalRunner):
                 permission_denials=denial_list,
                 message_ids=message_ids,
                 generation_ids=generation_ids,
+                session_id=extract_session_id(stdout_lines),
                 **self._provenance(stdout_lines, generation_ids, cost_usd, cost_source),
             )
         except Exception as e:
@@ -601,6 +610,7 @@ class ClaudeCodeRunner(EvalRunner):
                 exit_code=-1, stdout="", stderr=str(e), duration_s=duration,
                 message_ids=message_ids,
                 generation_ids=generation_ids,
+                session_id=extract_session_id(stdout_lines),
                 **self._provenance(stdout_lines, generation_ids, None, cost_source),
             )
         finally:
@@ -620,7 +630,8 @@ class ClaudeCodeRunner(EvalRunner):
         # Clean up session directory now that SubagentStop hooks have fired
         # and copied transcripts.  Without this, session files accumulate
         # in ~/.claude/projects/ for every eval run.
-        self._cleanup_session(workspace)
+        if not keep_session:
+            self._cleanup_session(workspace)
 
         # Extract usage from collected stream-json lines
         raw_output = result_obj
@@ -703,6 +714,7 @@ class ClaudeCodeRunner(EvalRunner):
             raw_output=raw_output,
             message_ids=message_ids,
             generation_ids=generation_ids,
+            session_id=extract_session_id(stdout_lines),
             **self._provenance(stdout_lines, generation_ids, cost_usd, cost_source),
         )
 
@@ -838,6 +850,10 @@ class ClaudeCodeRunner(EvalRunner):
                     f"the same directory name: {previous} and {plugin}")
             staged.append(str(stage_plugin_dir(plugin, workspace)))
         return staged
+
+    def cleanup_session(self, workspace: Path) -> None:
+        """Remove session state an ``execute(keep_session=True)`` left behind."""
+        self._cleanup_session(workspace)
 
     @staticmethod
     def _cleanup_session(workspace: Path) -> None:

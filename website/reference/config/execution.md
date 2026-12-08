@@ -168,17 +168,46 @@ execution:
 | `env` | Merged over `execution.env` (step wins); `$VAR` resolved from the caller. |
 | `timeout`, `max_budget_usd`, `runner` | Optional per-step overrides; fall back to the `execution`/top-level defaults. |
 | `on_failure` | `fail` (default — abort the remaining steps) or `continue`. |
+| `continue_from` | Id of an earlier step whose agent session this step resumes (see below). `claude-code` runner only. |
+| `repeat_until`, `max_attempts` | Retry the step until a condition holds, at most `max_attempts` times (see [Retrying a step](#retrying-a-step)). Set both or neither. |
 
 **State passes through the shared workspace.** Every step runs in the same per-case
 working directory, so files written by one step are visible to the next — the same model
 [Harbor](../../guides/harbor.md) uses. Steps start a **fresh agent conversation** (no
-carried context).
+carried context) unless they set `continue_from`.
+
+**Continuing an earlier step's session.** `continue_from: <id>` resumes that step's agent
+session instead of starting a new one: the step's `prompt`/`arguments` become the next user
+turn, and the agent keeps everything the earlier step saw and did — its tool calls and
+reasoning, not just its final message. Use it for a correction or nudge step that should
+act like the same agent being told to try again:
+
+```yaml
+execution:
+  mode: case
+  steps:
+    - id: analyze
+      skill: my-skill
+      arguments: "{{ input.ticket }}"
+    - id: fix
+      continue_from: analyze
+      prompt: "The validator rejected your output; see validation.log. Fix it."
+```
+
+- `continue_from` must name an **earlier** step. Chains work: a step may continue a step
+  that itself continued another.
+- Both steps must run on a runner that can resume a session — currently `claude-code`.
+  Any other runner (`runner.type`, a step's `runner:` override, or `--agent`) is rejected.
+- If the earlier step left no session to resume (it crashed before the agent started),
+  the case fails rather than silently starting fresh.
+- Each step's metrics (cost, turns, tokens) count only that step's own turns.
 
 **Referencing an earlier step.** A step's `arguments`/`prompt` may use a `{{ steps.<id> }}`
 namespace in addition to `{{ input }}`:
 
 - `{{ steps.<id>.output }}` — that step's final assistant message,
-- `{{ steps.<id>.exit_code }}`, `{{ steps.<id>.files }}`.
+- `{{ steps.<id>.exit_code }}`, `{{ steps.<id>.files }}`,
+- `{{ hooks.<id>.* }}` — the latest result of a [named hook](hooks.md#hook-results-in-step-templates).
 
 **Shell work around steps** uses [hooks](hooks.md), not a step type: `before_each`/
 `after_each` wrap the whole case; the `before_step`/`after_step` phases wrap each step
@@ -200,10 +229,55 @@ judges:
 
 !!! note "Harbor round-trip"
     `execution.steps` generates a schema 1.4 `[[steps]]` Harbor task (one verifier per
-    step; whole-case judges run on the final step). Two things are **local-only**:
-    `after_step` hooks, and `{{ steps.<id> }}` argument references — on Harbor, steps share
-    state through the filesystem, so pass data between them via files rather than
-    `{{ steps.output }}` (a `{{ steps.* }}` reference fails Harbor task generation).
+    step; whole-case judges run on the final step). **Local-only**: `after_step` hooks,
+    `continue_from`, `repeat_until`, and `{{ steps.<id> }}` / `{{ hooks.<id> }}` argument
+    references — on Harbor, steps share state through the filesystem, so pass data between
+    them via files rather than `{{ steps.output }}` (any of these fails Harbor task
+    generation).
+
+### Retrying a step
+
+`repeat_until` + `max_attempts` re-run a step until a condition holds — typically a
+correction step that loops until a validator passes:
+
+```yaml
+hooks:
+  after_step:
+    - id: validate
+      command: python3 eval/scripts/validate.py
+execution:
+  mode: case
+  steps:
+    - id: analyze
+      skill: my-skill
+    - id: fix
+      continue_from: analyze
+      prompt: "Validation failed:\n{{ hooks.validate.output }}\nFix it."
+      repeat_until: "{{ hooks.validate.exit_code == 0 }}"
+      max_attempts: 3
+```
+
+- `repeat_until` is a Jinja template with the same values as the step's `prompt`
+  (`input`, `steps`, and [`hooks`](hooks.md#hook-results-in-step-templates)). It must
+  render `True` or `False`.
+- It is checked **before every attempt**: when it already holds, the step runs **0
+  times** (above: `analyze`'s output passed validation, so there is nothing to fix). Each
+  attempt's `after_step` hooks refresh `hooks.*` before the next check.
+- A reference to a hook that has not run yet counts as "not done". An id that no hook
+  declares is rejected at load; any other undefined value (a misspelled field) fails the
+  step instead of spending its attempts.
+- Still false after `max_attempts` attempts → the step **fails** (exit code 1,
+  `repeat_until still false after N attempt(s)`), and its `on_failure` applies. An
+  attempt whose agent itself fails also follows `on_failure`, as for any step.
+- With `continue_from`, attempt 1 resumes the named step's session and each later attempt
+  resumes the previous attempt's — the same agent, told to try again. Without it, each
+  attempt starts fresh (any runner). A later step that continues from a step which ran 0
+  times resumes the session that step would have continued.
+- Step hooks get `STEP_ATTEMPT` (1, 2, …); from attempt 2 the hook logs are named
+  `<phase>:<step>.<n>` so earlier attempts' logs are kept.
+- The step's metrics (`run_result.json` → `steps.<id>`) sum all attempts and add
+  `attempts` and `repeat_until_met`; `steps/<id>/stdout.log` holds every attempt, so a
+  `step:` judge sees the whole correction sequence.
 
 ## Injecting environment variables
 

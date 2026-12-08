@@ -697,6 +697,8 @@ class HookEntry:
     # behaves like the same entry written in eval.yaml.
     on_failure: Optional[str] = None  # None | "fail" | "continue"
     condition: str = ""
+    # Names the hook's latest result for step templates ({{ hooks.<id>.* }}).
+    id: str = ""
 
 
 @dataclass
@@ -710,6 +712,11 @@ class HooksConfig:
     before_scoring: list = field(default_factory=list)
     after_all: list = field(default_factory=list)
     before_report: list = field(default_factory=list)
+
+
+# Hook phases whose named results reach step templates ({{ hooks.<id> }}):
+# the ones that run inside a case before a later step renders.
+HOOK_RESULT_PHASES = ("before_each", "before_step", "after_step")
 
 
 @dataclass
@@ -851,6 +858,13 @@ class ExecutionConfig:
                 raise ValueError(
                     f"execution.steps: step ids must be unique, got {ids}."
                 )
+            for si, step in enumerate(self.steps):
+                target = getattr(step, "continue_from", "")
+                if target and target not in ids[:si]:
+                    raise ValueError(
+                        f"execution.steps: step '{step.id}': continue_from "
+                        f"'{target}' must name an earlier step "
+                        f"(earlier steps: {ids[:si]}).")
 
     def resolved_steps(self) -> list:
         """The pipeline as an explicit step list — one code path for the executor.
@@ -923,6 +937,10 @@ class RunnerConfig:
 RUNNER_TYPES = frozenset({
     "claude-code", "cli", "codex", "cursor", "fullsend", "responses-api",
 })
+
+# Runner types that can resume an earlier step's session
+# (``execution.steps[].continue_from``).
+RESUMABLE_RUNNER_TYPES = frozenset({"claude-code"})
 
 
 def _parse_runner_config(runner_raw, *, context="runner", reject_fullsend=None):
@@ -1029,6 +1047,14 @@ class StepConfig:
     max_budget_usd: Optional[float] = None
     runner: Optional[RunnerConfig] = None
     on_failure: str = "fail"  # "fail" (abort remaining steps) | "continue"
+    # id of an earlier step whose agent session this step resumes (the
+    # step's prompt/arguments become the next user turn) instead of
+    # starting a fresh conversation. Runner must be in RESUMABLE_RUNNER_TYPES.
+    continue_from: str = ""
+    # Retry loop: before each attempt, render repeat_until (Jinja, must give
+    # True/False); stop when True, fail the step after max_attempts.
+    repeat_until: str = ""
+    max_attempts: Optional[int] = None
 
     def __post_init__(self):
         if self.on_failure not in ("fail", "continue"):
@@ -1041,6 +1067,16 @@ class StepConfig:
             raise ValueError(
                 f"execution.steps: step '{self.id}': skill and prompt are "
                 "mutually exclusive.")
+
+
+_HOOK_REF_RE = re.compile(
+    r"""\bhooks\s*(?:\.\s*([A-Za-z_]\w*)|\[\s*['"]([A-Za-z_]\w*)['"]\s*\])""")
+
+
+def repeat_until_hook_ids(step) -> set:
+    """The hook ids a step's ``repeat_until`` refers to (``hooks.<id>`` or
+    ``hooks['<id>']``)."""
+    return {a or b for a, b in _HOOK_REF_RE.findall(step.repeat_until or "")}
 
 
 @dataclass
@@ -2386,6 +2422,35 @@ class EvalConfig:
                 raise ValueError(
                     f"execution.steps[{i}].max_budget_usd must be a "
                     "non-negative number")
+            # Only an absent key (or null) means "unset": `false`, `0` or `[]`
+            # must not silently turn a resuming step into a fresh one.
+            continue_from = s.get("continue_from")
+            if continue_from is None:
+                continue_from = ""
+            elif not isinstance(continue_from, str) or not continue_from.strip():
+                raise ValueError(
+                    f"execution.steps[{i}].continue_from must be a step id")
+            # As with continue_from: only an absent key (or null) is unset.
+            repeat_until = s.get("repeat_until")
+            max_attempts = s.get("max_attempts")
+            if repeat_until is None:
+                repeat_until = ""
+            elif not isinstance(repeat_until, str) or not repeat_until.strip():
+                raise ValueError(
+                    f"execution.steps[{i}].repeat_until must be a template "
+                    "string, e.g. \"{{ hooks.validate.exit_code == 0 }}\"")
+            if repeat_until and max_attempts is None:
+                raise ValueError(
+                    f"execution.steps[{i}].repeat_until needs max_attempts")
+            if max_attempts is not None and not repeat_until:
+                raise ValueError(
+                    f"execution.steps[{i}].max_attempts needs repeat_until")
+            if max_attempts is not None and (
+                    not isinstance(max_attempts, int)
+                    or isinstance(max_attempts, bool) or max_attempts < 1):
+                raise ValueError(
+                    f"execution.steps[{i}].max_attempts must be a positive "
+                    "integer")
             step = StepConfig(
                 id=s.get("id", "") or "",
                 name=s.get("name", "") or "",
@@ -2397,6 +2462,9 @@ class EvalConfig:
                 max_budget_usd=step_budget,
                 runner=step_runner,
                 on_failure=s.get("on_failure", "fail"),
+                continue_from=continue_from,
+                repeat_until=repeat_until,
+                max_attempts=max_attempts,
             )
             if not ((step.skill and step.skill.strip())
                     or (step.prompt and step.prompt.strip())):
@@ -2974,6 +3042,7 @@ class EvalConfig:
         hooks_raw = raw.get("hooks", {}) or {}
         phases = ["before_all", "before_each", "after_each", "before_step",
                   "after_step", "before_scoring", "after_all", "before_report"]
+        hook_ids = set()
         for phase in phases:
             entries = []
 
@@ -2991,12 +3060,37 @@ class EvalConfig:
                     raise ValueError(
                         f"hooks.{phase}: timeout must be a positive "
                         f"integer, got {timeout_val}")
+                hook_id = h.get("id") or ""
+                if hook_id and phase not in HOOK_RESULT_PHASES:
+                    raise ValueError(
+                        f"hooks.{phase}: id is only supported on "
+                        f"{', '.join(HOOK_RESULT_PHASES)} — the phases whose "
+                        "results reach step templates")
+                if hook_id:
+                    # Read in templates as hooks.<id>, so it must be a plain
+                    # identifier; one namespace across every phase.
+                    if (not isinstance(hook_id, str)
+                            or not hook_id.isidentifier()):
+                        raise ValueError(
+                            f"hooks.{phase}: id must be an identifier "
+                            f"(letters, digits, _), got {hook_id!r}")
+                    # Jinja looks up attributes before keys, so hooks.items
+                    # would be dict.items, not the hook named "items".
+                    if hasattr(dict, hook_id):
+                        raise ValueError(
+                            f"hooks.{phase}: id {hook_id!r} is reserved (it "
+                            "names a dict method); choose another id")
+                    if hook_id in hook_ids:
+                        raise ValueError(
+                            f"hooks: id '{hook_id}' is used more than once")
+                    hook_ids.add(hook_id)
                 entries.append(HookEntry(
                     command=h.get("command", ""),
                     timeout=timeout_val,
                     description=h.get("description", ""),
                     on_failure=on_failure_val,
                     condition=h.get("condition", ""),
+                    id=hook_id,
                 ))
             setattr(config.hooks, phase, entries)
 
@@ -3048,6 +3142,31 @@ class EvalConfig:
                     f"runner.type '{runner.type}' does not support "
                     "workspace_mode: repo because repository answer-key "
                     "protections cannot be enforced")
+
+        # A repeat_until naming a hook that does not exist could never become
+        # true: it would spend every attempt. Reject it at load.
+        for step in config.execution.steps:
+            unknown = repeat_until_hook_ids(step) - hook_ids
+            if unknown:
+                raise ValueError(
+                    f"execution.steps: step '{step.id}': repeat_until refers "
+                    f"to hooks {sorted(unknown)}, but no before_each/"
+                    f"before_step/after_step hook has that id.")
+
+        # A resumed session must be resumed by the runner that created it, so
+        # both ends of a continue_from need a runner that can resume.
+        steps_by_id = {s.id: s for s in config.execution.steps}
+        for step in config.execution.steps:
+            if not step.continue_from:
+                continue
+            for end in (step, steps_by_id[step.continue_from]):
+                rtype = (end.runner or config.runner).type
+                if rtype not in RESUMABLE_RUNNER_TYPES:
+                    raise ValueError(
+                        f"execution.steps: step '{step.id}': continue_from "
+                        f"needs a runner that can resume a session "
+                        f"({sorted(RESUMABLE_RUNNER_TYPES)}); step "
+                        f"'{end.id}' uses runner '{rtype}'.")
 
         # Fail fast on a judge model that cannot be routed to a provider backend.
         # Only statically-known models are checked (`models.judge` and per-judge

@@ -97,7 +97,9 @@ The output is the same `eval/runs/<id>/` layout as a local run (`summary.yaml`,
     **where** it runs. The same file works locally, on Podman, on Kubernetes, and on
     [EvalHub](evalhub.md). See [Backends](../concepts/backends.md). Exceptions:
     `runner.type: cursor` and `runner.type: fullsend` are local-only — Harbor has
-    no cursor or fullsend agent.
+    no cursor or fullsend agent. The multi-step options `continue_from` and
+    `repeat_until`, and `{{ hooks.<id> }}` references, are local-only too: Harbor
+    rejects them (see [Multi-step pipelines](../reference/config/execution.md#multi-step-pipelines)).
 
 !!! warning "Mounts are local-Podman only"
     Host bind mounts are implemented by the bundled Podman environment. Supplying

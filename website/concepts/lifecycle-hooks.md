@@ -91,6 +91,7 @@ hooks:
 | `description` | string | `""` | Label shown in logs (falls back to the first 60 chars of `command`) |
 | `on_failure` | `fail` \| `continue` | `fail` (`continue` for `after_each`) | `fail` aborts the phase (for `after_each`: fails the case); `continue` logs and proceeds. Both are validated at config load |
 | `condition` | string | `""` | Bash guard (30 s timeout). Exit `0` → run the hook; anything else → `SKIP` |
+| `id` | identifier | `""` | Exposes the hook's latest result to later steps as `{{ hooks.<id>.* }}`. Only on `before_each`, `before_step` and `after_step`; see [Hook results in step templates](../reference/config/hooks.md#hook-results-in-step-templates) |
 
 Hooks in a phase run **sequentially** in list order.
 

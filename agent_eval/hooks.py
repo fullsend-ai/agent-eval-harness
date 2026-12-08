@@ -342,6 +342,43 @@ def describe_hook_failure(result: HookResult, index: int) -> str:
     return f"{result.phase}[{index}]: {_hook_label(result.hook)} ({detail})"
 
 
+# A hook's output reaches step prompts via {{ hooks.<id>.output }}; keep the
+# end (where a validator's verdict usually is) of anything longer.
+_MAX_HOOK_RESULT_OUTPUT = 16 * 1024
+
+
+def hook_result_context(result: HookResult, step_id: str = "") -> dict:
+    """A hook run as the ``{{ hooks.<id> }}`` template value: exit code,
+    timeout flag, the step it ran for, and its combined stdout/stderr (the
+    harness-written log, capped to its last ``_MAX_HOOK_RESULT_OUTPUT``
+    bytes)."""
+    output = ""
+    if result.log_file is not None:
+        try:
+            fd = os.open(result.log_file, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            fd = None
+        if fd is not None:
+            try:
+                size = os.fstat(fd).st_size
+                if size > _MAX_HOOK_RESULT_OUTPUT:
+                    os.lseek(fd, size - _MAX_HOOK_RESULT_OUTPUT, os.SEEK_SET)
+                raw = os.read(fd, _MAX_HOOK_RESULT_OUTPUT)
+            except OSError:
+                raw, size = b"", 0
+            finally:
+                os.close(fd)
+            output = raw.decode("utf-8", errors="replace")
+            if size > _MAX_HOOK_RESULT_OUTPUT:
+                output = "[... earlier output truncated ...]\n" + output
+    return {
+        "exit_code": result.exit_code,
+        "timed_out": result.timed_out,
+        "output": output,
+        "step": step_id,
+    }
+
+
 def hook_results_record(results_by_phase: dict, base_dir: Path) -> dict:
     """Serialize per-phase HookResult lists for ``run_result.json``.
 

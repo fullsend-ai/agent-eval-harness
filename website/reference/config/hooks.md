@@ -55,6 +55,7 @@ Each entry in a phase list is a mapping:
 | `description` | string | `""` | Label shown in logs (falls back to the command's first line) |
 | `on_failure` | `fail` \| `continue` | `fail` (`continue` for `after_each`) | `fail` stops the scope the phase belongs to — the **run** for `before_all`, the **case** for `before_each`/`after_each`; `continue` logs and proceeds |
 | `condition` | string | `""` | Guard command; the hook runs only if it exits `0` |
+| `id` | identifier | `""` | Names the hook's latest result for multi-step templates (`{{ hooks.<id> }}`, see [below](#hook-results-in-step-templates)). Only on `before_each`, `before_step` and `after_step`; unique across them, and not a dict method name (`items`, `get`, …). An invalid `id` fails at config load |
 
 ```yaml title="eval.yaml"
 hooks:
@@ -179,6 +180,47 @@ in the working directory still works for the phases that run **before** the agen
 
     A drop file is ignored unless it is a regular file (not a symlink), under
     4 MiB, and parses to a mapping.
+
+## Hook results in step templates
+
+In a [multi-step](execution.md#multi-step-pipelines) case, a hook with an `id` in
+`before_each`, `before_step` or `after_step` exposes its **latest** result to later
+steps' `prompt`/`arguments` and to [`repeat_until`](execution.md#retrying-a-step):
+
+| Template value | Meaning |
+| --- | --- |
+| `{{ hooks.<id>.exit_code }}` | Exit code of the hook's latest run (`-1` on timeout) |
+| `{{ hooks.<id>.output }}` | Its combined stdout/stderr — the last 16 KB, with a truncation marker when longer |
+| `{{ hooks.<id>.timed_out }}` | Whether it timed out |
+| `{{ hooks.<id>.step }}` | The `STEP_ID` it ran with (empty for `before_each`) |
+
+```yaml title="eval.yaml"
+hooks:
+  after_step:
+    - id: validate
+      condition: '[ "$STEP_ID" != setup ]'   # step hooks run after EVERY step
+      command: python3 eval/scripts/validate.py
+execution:
+  mode: case
+  steps:
+    - {id: setup, skill: my-setup}
+    - {id: analyze, skill: my-skill}
+    - id: fix
+      continue_from: analyze
+      prompt: "Validation failed:\n{{ hooks.validate.output }}\nFix it."
+      repeat_until: "{{ hooks.validate.exit_code == 0 }}"
+      max_attempts: 3
+```
+
+- `before_step`/`after_step` hooks are global: they run around **every** step. Use
+  `condition` on `$STEP_ID` to limit a hook to some steps.
+- A run skipped by its `condition` **keeps the previous result**, so a validator limited
+  to some steps still reports its last real verdict.
+- A hook that has not run yet is undefined: referencing it in a `prompt` fails the case
+  (use `{{ hooks.x.output | default('') }}`), while in `repeat_until` it counts as "not done".
+  A `repeat_until` naming an id no hook declares is rejected at load, and a misspelled
+  field (`hooks.validate.exit_cod`) is an error rather than a silent retry.
+- Local-only: `{{ hooks.* }}` references fail Harbor task generation, like `{{ steps.* }}`.
 
 ## Failure, timeout, and logs
 
