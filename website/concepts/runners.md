@@ -405,10 +405,12 @@ runner:
 agent's own credentials on the host (for rfe-creator: a Vertex service-account key).
 Preparation (below) needs ≥ 0.58.0; an older binary prints a WARNING and skips it.
 
-When at least two selected cases run concurrently, the harness first runs
-`fullsend prepare <agent>` once, so the sandbox image is resolved and pulled once instead of
-once per case. This covers multi-step pipelines too, unless every step declares its own
-runner (a step without one inherits this runner and needs its image). A failed preparation
+In case mode, however many cases are selected and whether they run concurrently or
+sequentially, the harness first runs `fullsend prepare <agent>` once, so the sandbox image is
+resolved and pulled once, before the first case, instead of once per case or inside the first
+case's sandbox-create window. This covers multi-step pipelines too, unless every step
+declares its own runner (a step without one inherits this runner and needs its image). A
+failed preparation
 stops the run before any case starts, except a single-attempt sandbox preflight failure, which
 only warns. Preparation runs after `before_all` and before `before_each`, so values that
 select the image or authenticate the pull must come from shared env (`runner.env`,

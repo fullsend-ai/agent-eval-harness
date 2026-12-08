@@ -713,7 +713,9 @@ class FullsendRunner(EvalRunner):
         the cases start from — the image can depend on ``execution.env`` /
         ``runner.env`` (``FULLSEND_SANDBOX_IMAGE``) and ``before_all`` hook
         ``env`` outputs — so fullsend resolves the image from that starting
-        environment and pulls it once instead of once per concurrent case.
+        environment and pulls it once, before the first case, instead of
+        once per concurrent case or inside the first case's sandbox-create
+        window.
         ``before_each`` hook env is *not* part of it (prepare has already
         run by the time per-case hooks execute): environment values that
         affect the image resolution or the registry authentication the pull
@@ -761,8 +763,8 @@ class FullsendRunner(EvalRunner):
             with _print_lock:
                 print(f"  WARNING: {self._binary} has no 'prepare' "
                       "subcommand, so the sandbox image is not prepared "
-                      "before the cases and they will pull it "
-                      "concurrently; fullsend-ai/fullsend v0.58.0 or later "
+                      "before the cases and each will pull it "
+                      "itself; fullsend-ai/fullsend v0.58.0 or later "
                       "ships 'prepare'", flush=True)
             return
         cmd = [self._binary, "prepare", self._agent,
