@@ -2293,6 +2293,95 @@ def test_old_fullsend_binary_warns_and_concurrent_cases_still_run(
         assert (output_dir / "cases" / case_id / "run_result.json").is_file()
 
 
+def _fullsend_batch_project(tmp_path, hooks=None):
+    """The two-case project in batch mode: one invocation for all cases."""
+    project = _fullsend_case_project(tmp_path)
+    cfg = yaml.safe_load((project / "eval.yaml").read_text())
+    cfg["name"] = "fullsend-batch-prepare"
+    cfg["execution"].update({"mode": "batch",
+                             "arguments": "--input batch.yaml --headless"})
+    cfg["outputs"] = [{"path": "artifacts", "schema": "Reports",
+                       "batch_pattern": "report-{n}.md"}]
+    if hooks:
+        cfg["hooks"] = hooks
+    (project / "eval.yaml").write_text(yaml.dump(cfg))
+    return project
+
+
+def test_batch_run_is_prepared_once_before_its_invocation(tmp_path, fake_bin):
+    """Batch mode prepares too (#358): one prepare, after the before_all
+    hooks (their env reaches it) and before the single batch invocation."""
+    project = _fullsend_batch_project(tmp_path, hooks={"before_all": [{
+        "command": ("cat > \"$AGENT_EVAL_HOOK_OUTPUT\" <<'HOOKEOF'\n"
+                    "env:\n"
+                    "  BEFORE_ALL_VAR: from_before_all\n"
+                    "HOOKEOF\n"),
+        "description": "Suite env output",
+    }]})
+    env, _record, calls = _prepare_env(fake_bin, tmp_path,
+                                       FAKE_FULLSEND_ARTIFACTS="2")
+    exec_result, output_dir, _workspace = _run_execute(project, env)
+    assert exec_result.returncode == 0, exec_result.stderr
+
+    entries = _actual_calls(_read_calls(calls))
+    assert [e["argv"][0] for e in entries] == ["prepare", "run"]
+    prepare = entries[0]
+    assert prepare["argv"][1:] == [
+        "rfe-creator-eval",
+        "--fullsend-dir", str((project / ".fullsend").resolve()), "--json"]
+    assert prepare["env"]["EVAL_FLAG"] == "on"
+    assert prepare["env"]["BEFORE_ALL_VAR"] == "from_before_all"
+    assert prepare["env_task"] is None
+    assert entries[1]["env_task"] == "/rfe.speedrun --input batch.yaml --headless"
+    lines = exec_result.stdout.splitlines()
+    assert lines.index(next(line for line in lines if "| Prepared (" in line)) \
+        < lines.index(next(line for line in lines if "| Running: " in line))
+    assert (output_dir / "run_result.json").is_file()
+
+
+def test_batch_prepare_failure_fails_the_run_before_the_invocation(
+        tmp_path, fake_bin):
+    """A fatal preparation failure stops a batch run before its invocation;
+    after_all still runs (#358)."""
+    project = _fullsend_batch_project(tmp_path, hooks={
+        "after_all": [{"command": "touch $AGENT_EVAL_WORKSPACE/after_all.marker",
+                       "description": "suite teardown", "on_failure": "continue"}],
+    })
+    env, record, calls = _prepare_env(fake_bin, tmp_path,
+                                      FAKE_FULLSEND_PREPARE_FAIL="1",
+                                      FAKE_FULLSEND_PREPARE_KIND=
+                                      "image-unresolvable")
+    exec_result, output_dir, workspace = _run_execute(project, env)
+    assert exec_result.returncode == 1
+    assert "preparation failed before any case ran: image-unresolvable" \
+        in exec_result.stderr
+    assert [e["argv"][0] for e in _actual_calls(_read_calls(calls))] == ["prepare"]
+    assert not record.exists()  # the batch invocation never started
+    assert not (output_dir / "run_result.json").exists()
+    assert (workspace / "after_all.marker").is_file()
+
+
+@pytest.mark.parametrize("env_extra, warning", [
+    ({"FAKE_FULLSEND_PREPARE_FAIL": "1",
+      "FAKE_FULLSEND_PREPARE_KIND": "sandbox-preflight"},
+     "WARNING: fullsend prepare failed"),
+    ({"FAKE_FULLSEND_NO_PREPARE": "1"}, "no 'prepare' subcommand"),
+], ids=["advisory-kind", "old-binary"])
+def test_batch_prepare_warning_still_runs_the_invocation(
+        tmp_path, fake_bin, env_extra, warning):
+    """An advisory preflight failure or a fullsend without ``prepare`` warns,
+    and the batch invocation still runs (#358)."""
+    project = _fullsend_batch_project(tmp_path)
+    env, _record, calls = _prepare_env(fake_bin, tmp_path,
+                                       FAKE_FULLSEND_ARTIFACTS="2", **env_extra)
+    exec_result, output_dir, _workspace = _run_execute(project, env)
+    assert exec_result.returncode == 0, exec_result.stderr
+    assert warning in exec_result.stdout
+    runs = [e for e in _actual_calls(_read_calls(calls)) if e["argv"][0] == "run"]
+    assert len(runs) == 1
+    assert (output_dir / "run_result.json").is_file()
+
+
 def _run_with_extra_args(tmp_path, fake_bin, extra_args, **env_extra):
     """Two cases, parallelism 2, ``runner.extra_args`` set; returns the
     execute result, the prepare calls and the run calls."""

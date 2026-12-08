@@ -1011,6 +1011,11 @@ def _execute_batch(args, config, runner, output_dir, target, skill_args,
 
         save_hook_data(output_dir, global_hook_outputs.get("data"))
 
+        # Prepare (fullsend) before the single batch invocation too, under
+        # the same conditions and error semantics as case mode (#358).
+        _prepare_runner(runner, config,
+                        global_hook_outputs.get("env") or None)
+
         # Set MLflow environment in the workspace settings
         _inject_tracing(args.workspace, Path.cwd(), mlflow_experiment,
                         config.mlflow.tracking_uri)
@@ -2329,6 +2334,39 @@ def _verify_repo_unchanged(repo_root, initial_state):
     return True
 
 
+def _prepare_runner(runner, config, extra_env):
+    """Run ``runner.prepare()`` once before the first invocation, if it has one.
+
+    A runner that exposes prepare() (fullsend) gets it run after the
+    suite-level hook outputs, with the same binary and the environment the
+    invocations start from (execution/runner env plus ``before_all`` hook env
+    in ``extra_env`` — ``before_each`` env is not part of it, prepare has
+    already run by then). Case mode calls it before any case; batch mode
+    before its single invocation, whose one sandbox creation would otherwise
+    carry the whole cold image pull inside fullsend's sandbox-create window
+    (#358).
+
+    A fatal preparation failure exits 1 before anything runs (the caller's
+    ``finally`` still runs ``after_all``); an old binary and the advisory
+    kinds warn inside prepare() and return. A multi-step pipeline is prepared
+    too, unless every step declares its own runner: a step without one
+    inherits the top-level runner and needs its image warmed, so only a
+    pipeline whose steps all override it never runs the top-level runner.
+    """
+    prepare = getattr(runner, "prepare", None)
+    steps = config.execution.steps
+    all_steps_override_runner = bool(steps) and all(
+        getattr(step, "runner", None) for step in steps)
+    if all_steps_override_runner or not callable(prepare):
+        return
+    try:
+        prepare(extra_env=extra_env)
+    except Exception as exc:
+        print(f"ERROR: {runner.name} preparation failed before any "
+              f"case ran: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
 def _parse_input_overrides(items):
     """Parse repeated ``KEY=VALUE`` strings into a dict (values stay strings)."""
     out = {}
@@ -2458,33 +2496,12 @@ def _execute_per_case(args, config, runner, runner_cls,
                 workspace,
                 trusted_path=hook_output_path(log_dir, "before_all"))
 
-        # A runner that exposes prepare() (fullsend) gets it run once, before
-        # any case, after the suite-level hook outputs, with the same binary
-        # and the environment the cases start from (execution/runner env plus
-        # before_all hook env — before_each env is not part of it, prepare
-        # has already run by then) — for every case-mode run, whatever the
-        # case count or parallelism. Concurrent cold pulls of the sandbox
-        # image are a possible contributor to runner disk exhaustion (#348),
-        # and even a sequential or single-case run's first case would
-        # otherwise cold-pull the image inside fullsend's sandbox-create
-        # window (#352).
-        # A fatal preparation failure fails the run before a
-        # case starts; an old binary and the advisory kinds warn and
-        # continue. A multi-step pipeline is prepared too, unless every step
-        # declares its own runner: a step without one inherits the top-level
-        # runner and needs its image warmed, so only a pipeline whose steps
-        # all override it never runs the top-level runner.
-        prepare = getattr(runner, "prepare", None)
-        steps = config.execution.steps
-        all_steps_override_runner = bool(steps) and all(
-            getattr(step, "runner", None) for step in steps)
-        if not all_steps_override_runner and callable(prepare):
-            try:
-                prepare(extra_env=global_hook_outputs.get("env") or None)
-            except Exception as exc:
-                print(f"ERROR: {runner.name} preparation failed before any "
-                      f"case ran: {exc}", file=sys.stderr)
-                sys.exit(1)
+        # Every case-mode run, whatever the case count or parallelism:
+        # concurrent cold pulls of the sandbox image are a possible
+        # contributor to runner disk exhaustion (#348), and even a sequential
+        # or single-case run's first case would otherwise cold-pull the image
+        # inside fullsend's sandbox-create window (#352).
+        _prepare_runner(runner, config, global_hook_outputs.get("env") or None)
 
         if effective_parallelism > 1:
             from concurrent.futures import ThreadPoolExecutor, as_completed

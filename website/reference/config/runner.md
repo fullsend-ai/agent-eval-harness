@@ -379,8 +379,9 @@ run — whatever the number of selected cases, and whether they run concurrently
 (`--parallelism` / `execution.parallelism` greater than 1) or sequentially.
 Concurrent cases would otherwise race to cold-pull the sandbox image, and even a
 sequential or single-case run's first case would cold-pull it inside fullsend's
-`openshell sandbox create` window. Batch mode has a single invocation and does
-not prepare.
+`openshell sandbox create` window. Batch mode prepares the same way, once
+before its single invocation, whose one sandbox creation would otherwise carry
+the whole cold pull inside that window; it stays one invocation for all cases.
 The preparation uses the same resolved binary,
 agent, directory and the environment the cases start from (`execution.env`,
 `runner.env` and `before_all` hook `env` outputs), so fullsend resolves and
@@ -463,7 +464,8 @@ pipeline (`execution.steps`) is prepared like any other case-mode run, **unless
 every step declares its own `runner`**: a step without one inherits the top-level
 runner and needs its image warmed, so only a pipeline whose steps all override
 the runner never runs the top-level fullsend and skips preparation. Batch mode
-and other runner types never prepare.
+is prepared once, before its invocation, with the same error handling (a fatal
+failure stops the run before the invocation). Other runner types never prepare.
 
 The process environment carries `FULLSEND_TASK="/<skill> <args>"`,
 `AGENT_EVAL_SUBAGENT_MODEL` (only when a subagent model is set; the agent definition
