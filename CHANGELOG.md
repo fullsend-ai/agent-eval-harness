@@ -1,3 +1,11 @@
+# [1.71.0](https://github.com/fullsend-ai/agent-eval-harness/compare/v1.70.0...v1.71.0) (2026-12-08)
+
+
+### Features
+
+* **eval-run:** prepare fullsend before sequential runs ([e060d29](https://github.com/fullsend-ai/agent-eval-harness/commit/e060d2911ab804a3e7821a7766a9fb3a37957d39)), closes [#352](https://github.com/fullsend-ai/agent-eval-harness/issues/352)
+* **eval-run:** prepare fullsend for single-case runs too ([4f88b22](https://github.com/fullsend-ai/agent-eval-harness/commit/4f88b225173f7b7277c8d79ed36482922f3cad82)), closes [#352](https://github.com/fullsend-ai/agent-eval-harness/issues/352) [#352](https://github.com/fullsend-ai/agent-eval-harness/issues/352)
+
 # [1.70.0](https://github.com/fullsend-ai/agent-eval-harness/compare/v1.69.1...v1.70.0) (2026-12-01)
 
 
