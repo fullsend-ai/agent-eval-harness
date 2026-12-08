@@ -1018,6 +1018,29 @@ outputs:
         assert fix["attempts"] == 0 and fix["repeat_until_met"] is True
         assert res["exit_code"] == 0
 
+    def test_step_judge_on_a_zero_attempt_step_sees_an_empty_trace(
+            self, tmp_path):
+        runner = _AnswerFake({"s-analyze": ["42"], None: []})
+        res, out = self._run(tmp_path, runner)
+        assert res["steps"]["fix"]["attempts"] == 0
+        cd = out / "cases" / "case-1"
+        # the whole case has a conversation (analyze ran), as collect leaves it
+        (cd / "events.json").write_text(
+            json.dumps(parse_stream_events(_jsonl("OUT-s-analyze"))))
+        cfg = EvalConfig.from_yaml(_write(tmp_path, """
+name: t
+execution:
+  mode: case
+  steps:
+    - {id: analyze, skill: s-analyze}
+    - {id: fix, prompt: go, repeat_until: "{{ true }}", max_attempts: 1}
+dataset: {path: __TMP__/cases}
+judges:
+  - {name: fix_j, step: fix, check: "return (outputs.get('conversation', '') == '', '')"}
+""", name="score.yaml"))
+        pc = sc.score_cases(sc.load_judges(cfg), [cd], cfg)["per_case"]["case-1"]
+        assert pc["fix_j"]["value"] is True   # not the whole-case conversation
+
     def test_gives_up_after_max_attempts(self, tmp_path):
         runner = _AnswerFake({"s-analyze": ["40"], None: ["41", "41"]})
         res, _ = self._run(tmp_path, runner)

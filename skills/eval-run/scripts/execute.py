@@ -2063,6 +2063,12 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
                         m["error"] = (f"repeat_until still false after "
                                       f"{attempt} attempt(s)")
                     step_metrics[step_id] = m
+                    if attempt == 0:
+                        # Scoring builds step records from these dirs, so a
+                        # `step:` judge on a step that never ran must find an
+                        # empty one, not fall back to the whole case.
+                        (case_output / "steps" / step_id).mkdir(
+                            parents=True, exist_ok=True)
                     if attempt == 0 and step.continue_from in session_ids:
                         # Ran 0 times: the conversation is unchanged, so a
                         # later step continuing from this one resumes it.
