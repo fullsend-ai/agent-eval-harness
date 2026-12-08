@@ -374,14 +374,13 @@ load time on `execution.prompt` configs and on an agent judge's `agent.runner`
 ```
 
 In case mode the harness first runs `<binary> prepare <agent> --fullsend-dir <abs
-fullsend_dir> --json [forwarded flags]` **once, before the cases**, whenever more than one
-case is selected — whether they run concurrently (`--parallelism` /
-`execution.parallelism` greater than 1) or sequentially. Concurrent cases would
-otherwise race to cold-pull the sandbox image, and even a sequential run's first
-case would cold-pull it inside fullsend's `openshell sandbox create` window. A
-single selected case pays its own pull either way, so prepare is skipped there
-rather than duplicate its sandbox creation. Batch mode has a single invocation
-and does not prepare either.
+fullsend_dir> --json [forwarded flags]` **once, before the cases**, in every case-mode
+run — whatever the number of selected cases, and whether they run concurrently
+(`--parallelism` / `execution.parallelism` greater than 1) or sequentially.
+Concurrent cases would otherwise race to cold-pull the sandbox image, and even a
+sequential or single-case run's first case would cold-pull it inside fullsend's
+`openshell sandbox create` window. Batch mode has a single invocation and does
+not prepare.
 The preparation uses the same resolved binary,
 agent, directory and the environment the cases start from (`execution.env`,
 `runner.env` and `before_all` hook `env` outputs), so fullsend resolves and
@@ -460,7 +459,7 @@ and process-group teardown as a run, bounded at 1800 s independently of
 
 **Scope.** Uses the `prepare` of a `fullsend` that provides it (see fullsend's
 `prepare` documentation); an older one warns and runs unprepared. A multi-step
-pipeline (`execution.steps`) is prepared like any other multi-case run, **unless
+pipeline (`execution.steps`) is prepared like any other case-mode run, **unless
 every step declares its own `runner`**: a step without one inherits the top-level
 runner and needs its image warmed, so only a pipeline whose steps all override
 the runner never runs the top-level fullsend and skips preparation. Batch mode

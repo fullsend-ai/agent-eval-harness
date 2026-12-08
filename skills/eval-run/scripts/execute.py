@@ -2357,13 +2357,12 @@ def _execute_per_case(args, config, runner, runner_cls,
         # any case, after the suite-level hook outputs, with the same binary
         # and the environment the cases start from (execution/runner env plus
         # before_all hook env — before_each env is not part of it, prepare
-        # has already run by then) — whenever at least two cases are
-        # selected, concurrent or sequential. Concurrent cold pulls of the
-        # sandbox image are a possible contributor to runner disk exhaustion
-        # (#348), and even a sequential run's first case would otherwise
-        # cold-pull the image inside fullsend's sandbox-create window
-        # (#352). A single case pays its own pull either way, so preparing
-        # would only duplicate its sandbox creation: it is skipped there.
+        # has already run by then) — for every case-mode run, whatever the
+        # case count or parallelism. Concurrent cold pulls of the sandbox
+        # image are a possible contributor to runner disk exhaustion (#348),
+        # and even a sequential or single-case run's first case would
+        # otherwise cold-pull the image inside fullsend's sandbox-create
+        # window (#352).
         # A fatal preparation failure fails the run before a
         # case starts; an old binary and the advisory kinds warn and
         # continue. A multi-step pipeline is prepared too, unless every step
@@ -2371,12 +2370,10 @@ def _execute_per_case(args, config, runner, runner_cls,
         # runner and needs its image warmed, so only a pipeline whose steps
         # all override it never runs the top-level runner.
         prepare = getattr(runner, "prepare", None)
-        multiple_cases = len(case_order) > 1
         steps = config.execution.steps
         all_steps_override_runner = bool(steps) and all(
             getattr(step, "runner", None) for step in steps)
-        if (multiple_cases and not all_steps_override_runner
-                and callable(prepare)):
+        if not all_steps_override_runner and callable(prepare):
             try:
                 prepare(extra_env=global_hook_outputs.get("env") or None)
             except Exception as exc:

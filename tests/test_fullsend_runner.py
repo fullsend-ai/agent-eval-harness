@@ -1916,10 +1916,10 @@ def test_prepare_runs_once_before_every_case(tmp_path, fake_bin, source):
         assert (output_dir / "cases" / case_id / "run_result.json").is_file()
 
 
-def test_prepare_skipped_for_a_single_selected_case(tmp_path, fake_bin):
-    """One selected case pays its own pull either way, however high the
-    requested parallelism: prepare would only duplicate its sandbox
-    creation, so it is skipped and the case just runs (#348, #352)."""
+def test_prepare_runs_before_a_single_selected_case(tmp_path, fake_bin):
+    """One selected case is prepared too, however high the requested
+    parallelism: its one case would otherwise carry the whole cold pull
+    inside fullsend's sandbox-create window (#352)."""
     project = _fullsend_case_project(tmp_path)
     import shutil
     shutil.rmtree(project / "cases" / "case-002")
@@ -1929,7 +1929,7 @@ def test_prepare_skipped_for_a_single_selected_case(tmp_path, fake_bin):
                                                       parallelism=15)
     assert exec_result.returncode == 0, exec_result.stderr
     entries = _actual_calls(_read_calls(calls))
-    assert [e["argv"][0] for e in entries] == ["run"]  # no prepare
+    assert [e["argv"][0] for e in entries] == ["prepare", "run"]
     assert (output_dir / "cases" / "case-001" / "run_result.json").is_file()
 
 
