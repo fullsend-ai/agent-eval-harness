@@ -760,6 +760,9 @@ def _run_eval_on_harbor(
                 f"{', '.join(removed_thresholds)}. Remove those thresholds "
                 "or run the model judges.")
 
+    # Before the reuse/generate choice: reused packages skip generation's checks.
+    tasks_mod.reject_local_only_steps(config)
+
     # 1. Use pre-generated task packages if present; else generate them.
     existing = _count_task_packages(tasks_dir)
     if existing and not regenerate:

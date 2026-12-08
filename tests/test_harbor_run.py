@@ -485,6 +485,26 @@ def test_pregenerated_tasks_reject_generation_only_flags(tmp_path):
             tasks_dir=tasks_dir, jobs_dir=tmp_path / "jobs", cases=["case-1"])
 
 
+def test_pregenerated_tasks_still_reject_continue_from(tmp_path):
+    # Reusing packages skips generation, so the local-only step check has to
+    # run on that path too, not only inside generate_tasks.
+    config_path = tmp_path / "eval.yaml"
+    config_path.write_text(yaml.safe_dump({
+        "name": "t",
+        "execution": {"steps": [
+            {"id": "a", "skill": "x"},
+            {"id": "b", "prompt": "fix it", "continue_from": "a"},
+        ]},
+        "runner": {"type": "claude-code"}, "dataset": {"path": ""}}))
+    tasks_dir = tmp_path / "tasks"
+    (tasks_dir / "case-1").mkdir(parents=True)
+    (tasks_dir / "case-1" / "task.toml").write_text("x")
+    with pytest.raises(ValueError, match="continue_from, which is local-only"):
+        run_mod.run_eval_on_harbor(
+            config_path, image=None, model="m", output_dir=tmp_path / "out",
+            tasks_dir=tasks_dir, jobs_dir=tmp_path / "jobs")
+
+
 def test_pregenerated_deterministic_tasks_rejected_for_full_run(tmp_path):
     config = _config(tmp_path)
     tasks = tmp_path / "tasks"

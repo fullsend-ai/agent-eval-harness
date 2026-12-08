@@ -751,7 +751,7 @@ def main():
     _RECONCILE_OPTS.update(strict_cost=args.strict_cost, strict_routing=args.strict_routing,
                            allow_estimate=args.allow_estimate)
 
-    from agent_eval.config import EvalConfig
+    from agent_eval.config import RESUMABLE_RUNNER_TYPES, EvalConfig
     from agent_eval.run_location import RunLocationError, resolve_run_dir
     config = EvalConfig.from_yaml(args.config)
 
@@ -849,6 +849,17 @@ def main():
                   "repo because repository answer-key protections cannot "
                   "be enforced", file=sys.stderr)
             sys.exit(1)
+    # Same for continue_from: a step on the default runner that resumes, or
+    # is resumed, needs a runner that can resume a session.
+    steps_by_id = {s.id: s for s in config.execution.steps}
+    if agent not in RESUMABLE_RUNNER_TYPES and any(
+            not end.runner
+            for s in config.execution.steps if s.continue_from
+            for end in (s, steps_by_id[s.continue_from])):
+        print(f"ERROR: runner '{agent}' cannot resume a session, which "
+              "execution.steps[].continue_from needs; use "
+              f"{sorted(RESUMABLE_RUNNER_TYPES)}", file=sys.stderr)
+        sys.exit(1)
     runner_cls = RUNNERS[agent]
 
     # Provider plan (spec 014): built iff the effective skill model is an
@@ -1943,6 +1954,12 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
     last_result = None
     error_msg = ""
     aborted_at = None
+    # continue_from: every step keeps its session on disk (one runner's
+    # cleanup clears the whole workspace's sessions, so a later fresh step
+    # would delete one still to be resumed); the case releases them at the end.
+    resuming = any(s.continue_from for s in steps)
+    session_ids = {}
+    session_runners = []
 
     try:
         if has_hooks:
@@ -2028,6 +2045,23 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
                   f"({step_id}): {'/' + step_target if step_target else 'prompt'}",
                   file=sys.stderr)
 
+            resume_kwargs = {}
+            # Only a runner that can resume keeps sessions (config validation
+            # guarantees both ends of every continue_from are such a runner);
+            # other steps in the case run exactly as without continue_from.
+            if resuming and hasattr(step_runner, "cleanup_session"):
+                resume_kwargs["keep_session"] = True
+                if step_runner not in session_runners:
+                    session_runners.append(step_runner)
+            if step.continue_from:
+                resume_id = session_ids.get(step.continue_from)
+                if not resume_id:
+                    raise RuntimeError(
+                        f"step '{step_id}': cannot continue_from "
+                        f"'{step.continue_from}' — that step reported no "
+                        "session id")
+                resume_kwargs["resume_session_id"] = resume_id
+
             step_result = None
             try:
                 if step_hook_env is not None and config.hooks.before_step:
@@ -2067,6 +2101,7 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
                     max_budget_usd=step_budget,
                     timeout_s=step_timeout,
                     extra_env=step_env or None,
+                    **resume_kwargs,
                 ))
             finally:
                 if step_hook_env is not None and config.hooks.after_step:
@@ -2079,6 +2114,15 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
                         phase_name=f"after_step:{step_id}", case_id=case_id)
 
             last_result = step_result
+            if step_result.session_id:
+                session_ids[step_id] = step_result.session_id
+            if step.continue_from and step_result.generation_ids:
+                # The resumed session's transcript also holds the earlier
+                # steps' generations; keep only this step's own.
+                earlier = {i for m in step_metrics.values()
+                           for i in (m.get("generation_ids") or [])}
+                step_result.generation_ids = [
+                    i for i in step_result.generation_ids if i not in earlier]
             step_dir = case_output / "steps" / step_id
             step_dir.mkdir(parents=True, exist_ok=True)
             if step_result.stdout:
@@ -2120,6 +2164,10 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
         print(f"    → {case_id}: ERROR ({exc})", file=sys.stderr)
         error_msg = str(exc)
     finally:
+        for kept in session_runners:
+            cleanup = getattr(kept, "cleanup_session", None)
+            if cleanup is not None:
+                cleanup(case_ws)
         if has_hooks and config.hooks.after_each and case_hook_env is not None:
             hook_results["after_each"] = run_hooks_safe(
                 config.hooks.after_each, env=case_hook_env,
