@@ -2043,6 +2043,34 @@ class JudgeConfig:
     # gold answers, which is why it is redacted by default — this flag is a
     # claim about the judge's prompt, owned by whoever wrote the eval config.
     feedback_rationale: bool = False
+    # Rubric cross-check for a numeric LLM judge: a regex with one capture group
+    # that finds the score the judge's own rationale states, e.g.
+    # 'TOTAL:\s*(\d+)\s*/\s*10' for a rubric whose prompt defines the score as
+    # the TOTAL line. When the rationale states a score (last match) and the
+    # verdict's `score` field disagrees, the sample takes the rationale's value
+    # and the result records it under `score_corrections`. Observed: Sonnet 5.5
+    # under structured output now and then writes a full 9/10 rubric and then
+    # `"score": 0`. Empty = no cross-check.
+    score_from_rationale: str = ""
+
+
+def _check_score_from_rationale(j: dict) -> str:
+    """Validate a judge's `score_from_rationale` regex (see JudgeConfig)."""
+    pattern = j.get("score_from_rationale") or ""
+    if not pattern:
+        return ""
+    ctx = f"Judge '{j.get('name', '')}': 'score_from_rationale'"
+    if not isinstance(pattern, str):
+        raise ValueError(f"{ctx} must be a regex string")
+    if j.get("feedback_type") == "bool":
+        raise ValueError(f"{ctx} applies to numeric judges only, not feedback_type: bool")
+    try:
+        groups = re.compile(pattern).groups
+    except re.error as exc:
+        raise ValueError(f"{ctx} is not a valid regex: {exc}") from exc
+    if groups != 1:
+        raise ValueError(f"{ctx} must have exactly one capture group (has {groups})")
+    return pattern
 
 
 @dataclass
@@ -2788,6 +2816,7 @@ class EvalConfig:
                         j.get("verdict"), f"Judge '{j.get('name', '')}': 'verdict'",
                         default=""),
                     feedback_rationale=bool(j.get("feedback_rationale", False)),
+                    score_from_rationale=_check_score_from_rationale(j),
                 )
             )
 
