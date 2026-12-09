@@ -409,7 +409,8 @@ In case mode, however many cases are selected and whether they run concurrently 
 sequentially, the harness first runs `fullsend prepare <agent>` once, so the sandbox image is
 resolved and pulled once, before the first case, instead of once per case or inside the first
 case's sandbox-create window. This covers multi-step pipelines too, unless every step
-declares its own runner (a step without one inherits this runner and needs its image). A
+declares its own runner (a step without one inherits this runner and needs its image).
+Batch mode is prepared the same way, once before its single invocation. A
 failed preparation
 stops the run before any case starts, except a single-attempt sandbox preflight failure, which
 only warns. Preparation runs after `before_all` and before `before_each`, so values that
