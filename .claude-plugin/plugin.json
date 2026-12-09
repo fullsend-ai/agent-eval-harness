@@ -1,6 +1,6 @@
 {
   "name": "agent-eval-harness",
-  "version": "1.71.0",
+  "version": "1.72.0",
   "description": "Agent and skill evaluation harness with MLflow integration",
   "author": {
     "name": "fullsend-ai"

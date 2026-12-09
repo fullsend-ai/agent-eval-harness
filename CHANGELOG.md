@@ -1,3 +1,10 @@
+# [1.72.0](https://github.com/fullsend-ai/agent-eval-harness/compare/v1.71.0...v1.72.0) (2026-12-09)
+
+
+### Features
+
+* **eval-run:** prepare fullsend before batch-mode runs ([571fb92](https://github.com/fullsend-ai/agent-eval-harness/commit/571fb92735955f1e6ff574318da2b0a491ca63cd)), closes [#358](https://github.com/fullsend-ai/agent-eval-harness/issues/358)
+
 # [1.71.0](https://github.com/fullsend-ai/agent-eval-harness/compare/v1.70.0...v1.71.0) (2026-12-08)
 
 
