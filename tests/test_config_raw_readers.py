@@ -63,10 +63,9 @@ ALLOWED_YAML_READERS = {
     "skills/eval-run/scripts/collect.py": {"main": "batch case order",
                                            "_selected_case_ids": "per-case case order"},
     "skills/eval-run/scripts/execute.py": {
-        "_resolve_skill_args": "batch.yaml", "_load_case_order": "case order",
-        "_detect_in_repo_mode": "case metadata", "_merge_input_overrides": "case input.yaml",
-        "_load_case_input": "case input.yaml", "_resolve_case_args": "case input.yaml",
-        "_run_single_case_in_repo": "case metadata"},
+        "_resolve_skill_args": "batch.yaml", "_execute_per_case": "case order / meta",
+        "_merge_input_overrides": "case input.yaml", "_run_multi_step_case": "case input.yaml",
+        "_run_single_case": "case input.yaml", "_run_single_case_in_repo": "case input.yaml"},
     "skills/eval-run/scripts/report.py": {"_load_yaml": "summary/review/annotations (the config goes through load_raw)",
                                           "_parse_analysis_frontmatter": "analysis.md frontmatter"},
     "skills/eval-run/scripts/score.py": {
