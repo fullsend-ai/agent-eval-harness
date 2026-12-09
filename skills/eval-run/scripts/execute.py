@@ -700,7 +700,8 @@ def _resolve_permissions(config):
     return filtered
 
 
-def main():
+def _parse_args():
+    """Parse execute.py's command line."""
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--workspace", required=True)
@@ -747,10 +748,15 @@ def main():
                              "values — e.g. matrix factor levels — so they resolve as "
                              "{KEY} in a cli runner command or {{ input.KEY }} in "
                              "arguments. Case fields win only if not overridden.")
-    args = parser.parse_args()
-    _RECONCILE_OPTS.update(strict_cost=args.strict_cost, strict_routing=args.strict_routing,
-                           allow_estimate=args.allow_estimate)
+    return parser.parse_args()
 
+
+def _load_config_and_run_dir(args):
+    """Load eval.yaml and resolve the run directory; exit 1 when it cannot
+    be resolved. Sets ``args.run_id`` to the resolved run id.
+
+    Returns ``(config, output_dir)``.
+    """
     from agent_eval.config import EvalConfig
     from agent_eval.run_location import RunLocationError, resolve_run_dir
     config = EvalConfig.from_yaml(args.config)
@@ -762,12 +768,12 @@ def main():
     except RunLocationError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
+    return config, output_dir
 
-    # Determine if prompt mode (execution.prompt is set)
-    is_prompt_mode = config.is_prompt_mode()
-    # Multi-step: execution.steps drives per-step targets; no single skill.
-    is_multi_step = bool(config.execution.steps)
 
+def _resolve_target(args, config, is_prompt_mode, is_multi_step):
+    """Resolve the skill to invoke: None for prompt/multi-step mode; exit 1
+    when skill mode has no skill."""
     # Resolve target (skill name or None for prompt/multi-step mode)
     # Priority: CLI --skill > config (execution.skill → top-level skill)
     target = args.skill or config.resolve_skill()
@@ -782,7 +788,11 @@ def main():
               "Set --skill, execution.skill, or execution.prompt in eval.yaml.",
               file=sys.stderr)
         sys.exit(1)
+    return target
 
+
+def _resolve_models(args, config):
+    """Resolve ``(model, subagent_model)``; exit 1 when no model is set."""
     # Resolve model: CLI > config; required to be set somewhere.
     model = args.model or config.models.skill
     if not model:
@@ -790,7 +800,12 @@ def main():
               file=sys.stderr)
         sys.exit(1)
     subagent_model = args.subagent_model or config.models.subagent or model
+    return model, subagent_model
 
+
+def _claim_run_dir(output_dir):
+    """Create the run directory, take ownership of it (the Stop-guard
+    pidfile) and mirror the console into it."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Fallback for the Stop-guard pidfile: already written by _early_pidfile()
@@ -807,6 +822,9 @@ def main():
     # viewer). The real stdout/stderr streams still receive everything.
     _setup_console_log(output_dir)
 
+
+def _resolve_skill_args(args, config, is_prompt_mode, is_multi_step):
+    """Resolve the skill arguments (or prompt) template for the run."""
     # Resolve skill args: CLI override > config > empty
     # Treat empty/whitespace-only strings as unset (normalize before fallback)
     # For prompt mode, use execution.prompt; for skill mode, use execution.arguments
@@ -828,8 +846,15 @@ def main():
                 entry = batch[0]
                 prompt_text = entry.get("prompt", "") if isinstance(entry, dict) else str(entry)
                 skill_args = skill_args.replace("{prompt}", prompt_text.strip())
+    return skill_args
 
-    # Build runner
+
+def _select_runner_cls(args, config):
+    """Resolve the runner and check it supports the config; exit 1 when it
+    is unknown or cannot honor ``inputs.tools`` / ``workspace_mode: repo``.
+
+    Returns ``(agent, runner_cls)``.
+    """
     agent = args.agent or config.runner.type
     if agent not in RUNNERS:
         print(f"ERROR: unknown runner '{agent}'. Available: {list(RUNNERS.keys())}",
@@ -849,12 +874,18 @@ def main():
                   "repo because repository answer-key protections cannot "
                   "be enforced", file=sys.stderr)
             sys.exit(1)
-    runner_cls = RUNNERS[agent]
+    return agent, RUNNERS[agent]
 
-    # Provider plan (spec 014): built iff the effective skill model is an
-    # openrouter:/ URI; preflight before any spend; one session (backfill
-    # worker, key-usage reads) shared by every case and closed in the finally
-    # — on every exit path (SystemExit, KeyboardInterrupt, exceptions).
+
+def _open_provider_session(config, args, agent, output_dir):
+    """Provider plan (spec 014): built iff the effective skill model is an
+    openrouter:/ URI; preflight before any spend; one session (backfill
+    worker, key-usage reads) shared by every case. The caller closes the
+    session in a finally — on every exit path (SystemExit,
+    KeyboardInterrupt, exceptions).
+
+    Returns ``(plan, session)``; both are None without a plan.
+    """
     plan = _build_provider_plan(config, args, agent, output_dir)
     session = None
     if plan is not None:
@@ -865,44 +896,182 @@ def main():
         except BaseException:
             plan.close()                 # a per-run key must not outlive a failed startup (exit 2 included)
             raise
-    try:
+    return plan, session
 
+
+def _new_runner(runner_cls, config, log_prefix, subagent_model,
+                mlflow_experiment, effort, permissions):
+    """Construct one runner instance from the eval config."""
+    return runner_cls.from_config(
+        config,
+        log_prefix=log_prefix,
+        subagent_model=subagent_model,
+        mlflow_experiment=mlflow_experiment,
+        mlflow_tracking_uri=config.mlflow.tracking_uri,
+        effort=effort,
+        permissions=permissions,
+        **_runner_overrides(),
+    )
+
+
+def _resolve_limits(args, config):
+    """Resolve ``(timeout_s, max_budget)``: CLI override > config > defaults."""
+    # Use explicit None checks so that 0 is preserved (an operator who
+    # passes --timeout 0 or sets max_budget_usd: 0 in the config gets
+    # exactly that, not the default).
+    timeout_s = (args.timeout if args.timeout is not None
+                 else config.execution.timeout if config.execution.timeout is not None
+                 else 3600)
+    max_budget = (args.max_budget if args.max_budget is not None
+                  else config.execution.max_budget_usd if config.execution.max_budget_usd is not None
+                  else 100.0)
+    return timeout_s, max_budget
+
+
+def _compose_system_prompt(config, agent):
+    """Compose system prompt: runner.system_prompt (if any) + harness prompt.
+
+    Skip the harness safety prompt for the opaque CLI runner — it references
+    tool interception hooks and permission controls that don't exist there.
+    """
+    existing_prompt = (config.runner.system_prompt or "").strip()
+    if agent == "cli":
+        return existing_prompt or None
+    return "\n\n".join(p for p in [existing_prompt, _HARNESS_SYSTEM_PROMPT] if p)
+
+
+def _build_run_hook_env(args, workspace, model, plan, output_dir):
+    """The run-level hook environment (before_all/after_all, and the base
+    every per-case hook environment extends)."""
+    return build_hook_env(
+        workspace=workspace,
+        run_id=args.run_id or "",
+        config_path=str(Path(args.config).resolve()),
+        project_root=str(Path.cwd()),
+        model=model,
+        plan=plan, run_dir=output_dir,
+    )
+
+
+def _run_before_all(config, hook_env, log_dir, workspace):
+    """Run before_all hooks and collect their outputs ({} without any)."""
+    global_hook_outputs = {}
+    if config.hooks.before_all:
+        print("Running before_all hooks...", file=sys.stderr)
+        run_hooks(config.hooks.before_all, env=hook_env,
+                  cwd=Path.cwd(), log_dir=log_dir,
+                  phase_name="before_all")
+        global_hook_outputs = collect_hook_outputs(
+            workspace,
+            trusted_path=hook_output_path(log_dir, "before_all"))
+    return global_hook_outputs
+
+
+def _run_after_all(config, hook_env, log_dir):
+    """Run after_all hooks (callers run this in a finally)."""
+    if config.hooks.after_all:
+        print("Running after_all hooks...", file=sys.stderr)
+        run_hooks_safe(config.hooks.after_all, env=hook_env,
+                       cwd=Path.cwd(), log_dir=log_dir,
+                       phase_name="after_all")
+
+
+def _inject_tracing(workspace, project_root, mlflow_experiment, tracking_uri):
+    """Set the MLflow tracing environment in ``workspace``'s settings
+    (a no-op without an experiment)."""
+    if mlflow_experiment:
+        from agent_eval.mlflow.experiment import inject_tracing_env
+        inject_tracing_env(workspace, project_root=project_root,
+                           tracking_uri=tracking_uri,
+                           experiment_name=mlflow_experiment)
+
+
+def _settings_path(workspace):
+    """``<workspace>/.claude/settings.json`` when it exists, else None."""
+    settings = Path(workspace) / ".claude" / "settings.json"
+    return settings if settings.exists() else None
+
+
+def _execute_batch(args, config, runner, output_dir, target, skill_args,
+                   model, mlflow_experiment, system_prompt, max_budget,
+                   timeout_s, eval_params, plan):
+    """Batch mode: one invocation for every case (the skill loops over
+    batch.yaml internally). Exits with the run's exit code."""
+    exec_label = f"/{target} {skill_args}" if target else skill_args
+    print(f"Executing: {exec_label}", file=sys.stderr)
+    print(f"Agent: {runner.name} | Model: {model}", file=sys.stderr)
+    print(f"Workspace: {args.workspace}", file=sys.stderr)
+
+    hook_env = _build_run_hook_env(args, args.workspace, model, plan, output_dir)
+    log_dir = output_dir / "hooks"
+
+    try:
+        global_hook_outputs = _run_before_all(
+            config, hook_env, log_dir, Path(args.workspace))
+
+        save_hook_data(output_dir, global_hook_outputs.get("data"))
+
+        # Set MLflow environment in the workspace settings
+        _inject_tracing(args.workspace, Path.cwd(), mlflow_experiment,
+                        config.mlflow.tracking_uri)
+
+        settings_path = _settings_path(args.workspace)
+
+        _bind_provider(runner)
+        result = _sanitize_run_result(runner.execute(
+            target=target,
+            args=skill_args,
+            workspace=Path(args.workspace),
+            model=model,
+            settings_path=settings_path,
+            system_prompt=system_prompt,
+            max_budget_usd=max_budget,
+            timeout_s=timeout_s,
+            extra_env=global_hook_outputs.get("env") or None,
+        ))
+
+        exit_code = _save_result(result, args, output_dir, runner, model, eval_params=eval_params)
+
+        # Copy batch input files to output dir for MLflow artifact logging.
+        _copy_input_files_batch(Path(args.workspace), output_dir)
+
+        sys.exit(exit_code)
+    finally:
+        _run_after_all(config, hook_env, log_dir)
+
+
+def main():
+    """Resolve the run from the command line and eval.yaml, then execute it
+    in case mode (once per case) or batch mode (once for every case)."""
+    args = _parse_args()
+    _RECONCILE_OPTS.update(strict_cost=args.strict_cost, strict_routing=args.strict_routing,
+                           allow_estimate=args.allow_estimate)
+
+    config, output_dir = _load_config_and_run_dir(args)
+
+    # Determine if prompt mode (execution.prompt is set)
+    is_prompt_mode = config.is_prompt_mode()
+    # Multi-step: execution.steps drives per-step targets; no single skill.
+    is_multi_step = bool(config.execution.steps)
+
+    target = _resolve_target(args, config, is_prompt_mode, is_multi_step)
+    model, subagent_model = _resolve_models(args, config)
+    _claim_run_dir(output_dir)
+    skill_args = _resolve_skill_args(args, config, is_prompt_mode, is_multi_step)
+    agent, runner_cls = _select_runner_cls(args, config)
+
+    plan, session = _open_provider_session(config, args, agent, output_dir)
+    try:
         mlflow_experiment = args.mlflow_experiment or config.mlflow.experiment
         effort = args.effort or config.runner.effort
 
         # Honor user-authored permissions (allow + deny) in every mode.
-        filtered_permissions = _resolve_permissions(config)
+        runner = _new_runner(runner_cls, config, "eval", subagent_model,
+                             mlflow_experiment, effort,
+                             _resolve_permissions(config))
 
-        runner = runner_cls.from_config(
-            config,
-            log_prefix="eval",
-            subagent_model=subagent_model,
-            mlflow_experiment=mlflow_experiment,
-            mlflow_tracking_uri=config.mlflow.tracking_uri,
-            effort=effort,
-            permissions=filtered_permissions,
-            **_runner_overrides(),
-        )
-
-        # Resolve timeout and budget: CLI override > config > defaults.
-        # Use explicit None checks so that 0 is preserved (an operator who
-        # passes --timeout 0 or sets max_budget_usd: 0 in the config gets
-        # exactly that, not the default).
-        timeout_s = (args.timeout if args.timeout is not None
-                     else config.execution.timeout if config.execution.timeout is not None
-                     else 3600)
-        max_budget = (args.max_budget if args.max_budget is not None
-                      else config.execution.max_budget_usd if config.execution.max_budget_usd is not None
-                      else 100.0)
-
-        # Compose system prompt: runner.system_prompt (if any) + harness prompt.
-        # Skip the harness safety prompt for the opaque CLI runner — it references
-        # tool interception hooks and permission controls that don't exist there.
-        existing_prompt = (config.runner.system_prompt or "").strip()
-        if agent == "cli":
-            system_prompt = existing_prompt or None
-        else:
-            system_prompt = "\n\n".join(p for p in [existing_prompt, _HARNESS_SYSTEM_PROMPT] if p)
+        timeout_s, max_budget = _resolve_limits(args, config)
+        system_prompt = _compose_system_prompt(config, agent)
 
         # Capture user-facing eval parameters that defined this run, for the report.
         eval_params = _build_eval_params(args, config, skill_args, max_budget, timeout_s, effort,
@@ -925,73 +1094,9 @@ def main():
                               target=target)
             return
 
-        # ── Batch execution (below) ──────────────────────────────────────
-        exec_label = f"/{target} {skill_args}" if target else skill_args
-        print(f"Executing: {exec_label}", file=sys.stderr)
-        print(f"Agent: {runner.name} | Model: {model}", file=sys.stderr)
-        print(f"Workspace: {args.workspace}", file=sys.stderr)
-
-        # Build hook environment for batch mode
-        run_id = args.run_id or ""
-        hook_env = build_hook_env(
-            workspace=args.workspace,
-            run_id=run_id,
-            config_path=str(Path(args.config).resolve()),
-            project_root=str(Path.cwd()),
-            model=model,
-            plan=plan, run_dir=output_dir,
-        )
-        log_dir = output_dir / "hooks"
-
-        try:
-            # Run before_all hooks and collect outputs
-            global_hook_outputs = {}
-            if config.hooks.before_all:
-                print("Running before_all hooks...", file=sys.stderr)
-                run_hooks(config.hooks.before_all, env=hook_env,
-                          cwd=Path.cwd(), log_dir=log_dir,
-                          phase_name="before_all")
-                global_hook_outputs = collect_hook_outputs(
-                    Path(args.workspace),
-                    trusted_path=hook_output_path(log_dir, "before_all"))
-
-            save_hook_data(output_dir, global_hook_outputs.get("data"))
-
-            # Set MLflow environment in the workspace settings
-            if mlflow_experiment:
-                from agent_eval.mlflow.experiment import inject_tracing_env
-                inject_tracing_env(args.workspace, project_root=Path.cwd(),
-                                   tracking_uri=config.mlflow.tracking_uri,
-                                   experiment_name=mlflow_experiment)
-
-            workspace_settings = Path(args.workspace) / ".claude" / "settings.json"
-            settings_path = workspace_settings if workspace_settings.exists() else None
-
-            _bind_provider(runner)
-            result = _sanitize_run_result(runner.execute(
-                target=target,
-                args=skill_args,
-                workspace=Path(args.workspace),
-                model=model,
-                settings_path=settings_path,
-                system_prompt=system_prompt,
-                max_budget_usd=max_budget,
-                timeout_s=timeout_s,
-                extra_env=global_hook_outputs.get("env") or None,
-            ))
-
-            exit_code = _save_result(result, args, output_dir, runner, model, eval_params=eval_params)
-
-            # Copy batch input files to output dir for MLflow artifact logging.
-            _copy_input_files_batch(Path(args.workspace), output_dir)
-
-            sys.exit(exit_code)
-        finally:
-            if config.hooks.after_all:
-                print("Running after_all hooks...", file=sys.stderr)
-                run_hooks_safe(config.hooks.after_all, env=hook_env,
-                               cwd=Path.cwd(), log_dir=log_dir,
-                               phase_name="after_all")
+        _execute_batch(args, config, runner, output_dir, target, skill_args,
+                       model, mlflow_experiment, system_prompt, max_budget,
+                       timeout_s, eval_params, plan)
     finally:
         if session is not None:
             session.close()

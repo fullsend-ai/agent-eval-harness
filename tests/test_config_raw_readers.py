@@ -63,7 +63,7 @@ ALLOWED_YAML_READERS = {
     "skills/eval-run/scripts/collect.py": {"main": "batch case order",
                                            "_selected_case_ids": "per-case case order"},
     "skills/eval-run/scripts/execute.py": {
-        "main": "batch.yaml", "_execute_per_case": "case order / meta",
+        "_resolve_skill_args": "batch.yaml", "_execute_per_case": "case order / meta",
         "_merge_input_overrides": "case input.yaml", "_run_multi_step_case": "case input.yaml",
         "_run_single_case": "case input.yaml", "_run_single_case_in_repo": "case input.yaml"},
     "skills/eval-run/scripts/report.py": {"_load_yaml": "summary/review/annotations (the config goes through load_raw)",
