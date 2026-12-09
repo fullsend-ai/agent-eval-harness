@@ -700,7 +700,8 @@ def _resolve_permissions(config):
     return filtered
 
 
-def main():
+def _parse_args():
+    """Parse execute.py's command line."""
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--workspace", required=True)
@@ -747,10 +748,15 @@ def main():
                              "values — e.g. matrix factor levels — so they resolve as "
                              "{KEY} in a cli runner command or {{ input.KEY }} in "
                              "arguments. Case fields win only if not overridden.")
-    args = parser.parse_args()
-    _RECONCILE_OPTS.update(strict_cost=args.strict_cost, strict_routing=args.strict_routing,
-                           allow_estimate=args.allow_estimate)
+    return parser.parse_args()
 
+
+def _load_config_and_run_dir(args):
+    """Load eval.yaml and resolve the run directory; exit 1 when it cannot
+    be resolved. Sets ``args.run_id`` to the resolved run id.
+
+    Returns ``(config, output_dir)``.
+    """
     from agent_eval.config import EvalConfig
     from agent_eval.run_location import RunLocationError, resolve_run_dir
     config = EvalConfig.from_yaml(args.config)
@@ -762,12 +768,12 @@ def main():
     except RunLocationError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
+    return config, output_dir
 
-    # Determine if prompt mode (execution.prompt is set)
-    is_prompt_mode = config.is_prompt_mode()
-    # Multi-step: execution.steps drives per-step targets; no single skill.
-    is_multi_step = bool(config.execution.steps)
 
+def _resolve_target(args, config, is_prompt_mode, is_multi_step):
+    """Resolve the skill to invoke: None for prompt/multi-step mode; exit 1
+    when skill mode has no skill."""
     # Resolve target (skill name or None for prompt/multi-step mode)
     # Priority: CLI --skill > config (execution.skill → top-level skill)
     target = args.skill or config.resolve_skill()
@@ -782,7 +788,11 @@ def main():
               "Set --skill, execution.skill, or execution.prompt in eval.yaml.",
               file=sys.stderr)
         sys.exit(1)
+    return target
 
+
+def _resolve_models(args, config):
+    """Resolve ``(model, subagent_model)``; exit 1 when no model is set."""
     # Resolve model: CLI > config; required to be set somewhere.
     model = args.model or config.models.skill
     if not model:
@@ -790,7 +800,12 @@ def main():
               file=sys.stderr)
         sys.exit(1)
     subagent_model = args.subagent_model or config.models.subagent or model
+    return model, subagent_model
 
+
+def _claim_run_dir(output_dir):
+    """Create the run directory, take ownership of it (the Stop-guard
+    pidfile) and mirror the console into it."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Fallback for the Stop-guard pidfile: already written by _early_pidfile()
@@ -807,6 +822,9 @@ def main():
     # viewer). The real stdout/stderr streams still receive everything.
     _setup_console_log(output_dir)
 
+
+def _resolve_skill_args(args, config, is_prompt_mode, is_multi_step):
+    """Resolve the skill arguments (or prompt) template for the run."""
     # Resolve skill args: CLI override > config > empty
     # Treat empty/whitespace-only strings as unset (normalize before fallback)
     # For prompt mode, use execution.prompt; for skill mode, use execution.arguments
@@ -828,8 +846,15 @@ def main():
                 entry = batch[0]
                 prompt_text = entry.get("prompt", "") if isinstance(entry, dict) else str(entry)
                 skill_args = skill_args.replace("{prompt}", prompt_text.strip())
+    return skill_args
 
-    # Build runner
+
+def _select_runner_cls(args, config):
+    """Resolve the runner and check it supports the config; exit 1 when it
+    is unknown or cannot honor ``inputs.tools`` / ``workspace_mode: repo``.
+
+    Returns ``(agent, runner_cls)``.
+    """
     agent = args.agent or config.runner.type
     if agent not in RUNNERS:
         print(f"ERROR: unknown runner '{agent}'. Available: {list(RUNNERS.keys())}",
@@ -849,12 +874,18 @@ def main():
                   "repo because repository answer-key protections cannot "
                   "be enforced", file=sys.stderr)
             sys.exit(1)
-    runner_cls = RUNNERS[agent]
+    return agent, RUNNERS[agent]
 
-    # Provider plan (spec 014): built iff the effective skill model is an
-    # openrouter:/ URI; preflight before any spend; one session (backfill
-    # worker, key-usage reads) shared by every case and closed in the finally
-    # — on every exit path (SystemExit, KeyboardInterrupt, exceptions).
+
+def _open_provider_session(config, args, agent, output_dir):
+    """Provider plan (spec 014): built iff the effective skill model is an
+    openrouter:/ URI; preflight before any spend; one session (backfill
+    worker, key-usage reads) shared by every case. The caller closes the
+    session in a finally — on every exit path (SystemExit,
+    KeyboardInterrupt, exceptions).
+
+    Returns ``(plan, session)``; both are None without a plan.
+    """
     plan = _build_provider_plan(config, args, agent, output_dir)
     session = None
     if plan is not None:
@@ -865,44 +896,182 @@ def main():
         except BaseException:
             plan.close()                 # a per-run key must not outlive a failed startup (exit 2 included)
             raise
-    try:
+    return plan, session
 
+
+def _new_runner(runner_cls, config, log_prefix, subagent_model,
+                mlflow_experiment, effort, permissions):
+    """Construct one runner instance from the eval config."""
+    return runner_cls.from_config(
+        config,
+        log_prefix=log_prefix,
+        subagent_model=subagent_model,
+        mlflow_experiment=mlflow_experiment,
+        mlflow_tracking_uri=config.mlflow.tracking_uri,
+        effort=effort,
+        permissions=permissions,
+        **_runner_overrides(),
+    )
+
+
+def _resolve_limits(args, config):
+    """Resolve ``(timeout_s, max_budget)``: CLI override > config > defaults."""
+    # Use explicit None checks so that 0 is preserved (an operator who
+    # passes --timeout 0 or sets max_budget_usd: 0 in the config gets
+    # exactly that, not the default).
+    timeout_s = (args.timeout if args.timeout is not None
+                 else config.execution.timeout if config.execution.timeout is not None
+                 else 3600)
+    max_budget = (args.max_budget if args.max_budget is not None
+                  else config.execution.max_budget_usd if config.execution.max_budget_usd is not None
+                  else 100.0)
+    return timeout_s, max_budget
+
+
+def _compose_system_prompt(config, agent):
+    """Compose system prompt: runner.system_prompt (if any) + harness prompt.
+
+    Skip the harness safety prompt for the opaque CLI runner — it references
+    tool interception hooks and permission controls that don't exist there.
+    """
+    existing_prompt = (config.runner.system_prompt or "").strip()
+    if agent == "cli":
+        return existing_prompt or None
+    return "\n\n".join(p for p in [existing_prompt, _HARNESS_SYSTEM_PROMPT] if p)
+
+
+def _build_run_hook_env(args, workspace, model, plan, output_dir):
+    """The run-level hook environment (before_all/after_all, and the base
+    every per-case hook environment extends)."""
+    return build_hook_env(
+        workspace=workspace,
+        run_id=args.run_id or "",
+        config_path=str(Path(args.config).resolve()),
+        project_root=str(Path.cwd()),
+        model=model,
+        plan=plan, run_dir=output_dir,
+    )
+
+
+def _run_before_all(config, hook_env, log_dir, workspace):
+    """Run before_all hooks and collect their outputs ({} without any)."""
+    global_hook_outputs = {}
+    if config.hooks.before_all:
+        print("Running before_all hooks...", file=sys.stderr)
+        run_hooks(config.hooks.before_all, env=hook_env,
+                  cwd=Path.cwd(), log_dir=log_dir,
+                  phase_name="before_all")
+        global_hook_outputs = collect_hook_outputs(
+            workspace,
+            trusted_path=hook_output_path(log_dir, "before_all"))
+    return global_hook_outputs
+
+
+def _run_after_all(config, hook_env, log_dir):
+    """Run after_all hooks (callers run this in a finally)."""
+    if config.hooks.after_all:
+        print("Running after_all hooks...", file=sys.stderr)
+        run_hooks_safe(config.hooks.after_all, env=hook_env,
+                       cwd=Path.cwd(), log_dir=log_dir,
+                       phase_name="after_all")
+
+
+def _inject_tracing(workspace, project_root, mlflow_experiment, tracking_uri):
+    """Set the MLflow tracing environment in ``workspace``'s settings
+    (a no-op without an experiment)."""
+    if mlflow_experiment:
+        from agent_eval.mlflow.experiment import inject_tracing_env
+        inject_tracing_env(workspace, project_root=project_root,
+                           tracking_uri=tracking_uri,
+                           experiment_name=mlflow_experiment)
+
+
+def _settings_path(workspace):
+    """``<workspace>/.claude/settings.json`` when it exists, else None."""
+    settings = Path(workspace) / ".claude" / "settings.json"
+    return settings if settings.exists() else None
+
+
+def _execute_batch(args, config, runner, output_dir, target, skill_args,
+                   model, mlflow_experiment, system_prompt, max_budget,
+                   timeout_s, eval_params, plan):
+    """Batch mode: one invocation for every case (the skill loops over
+    batch.yaml internally). Exits with the run's exit code."""
+    exec_label = f"/{target} {skill_args}" if target else skill_args
+    print(f"Executing: {exec_label}", file=sys.stderr)
+    print(f"Agent: {runner.name} | Model: {model}", file=sys.stderr)
+    print(f"Workspace: {args.workspace}", file=sys.stderr)
+
+    hook_env = _build_run_hook_env(args, args.workspace, model, plan, output_dir)
+    log_dir = output_dir / "hooks"
+
+    try:
+        global_hook_outputs = _run_before_all(
+            config, hook_env, log_dir, Path(args.workspace))
+
+        save_hook_data(output_dir, global_hook_outputs.get("data"))
+
+        # Set MLflow environment in the workspace settings
+        _inject_tracing(args.workspace, Path.cwd(), mlflow_experiment,
+                        config.mlflow.tracking_uri)
+
+        settings_path = _settings_path(args.workspace)
+
+        _bind_provider(runner)
+        result = _sanitize_run_result(runner.execute(
+            target=target,
+            args=skill_args,
+            workspace=Path(args.workspace),
+            model=model,
+            settings_path=settings_path,
+            system_prompt=system_prompt,
+            max_budget_usd=max_budget,
+            timeout_s=timeout_s,
+            extra_env=global_hook_outputs.get("env") or None,
+        ))
+
+        exit_code = _save_result(result, args, output_dir, runner, model, eval_params=eval_params)
+
+        # Copy batch input files to output dir for MLflow artifact logging.
+        _copy_input_files_batch(Path(args.workspace), output_dir)
+
+        sys.exit(exit_code)
+    finally:
+        _run_after_all(config, hook_env, log_dir)
+
+
+def main():
+    """Resolve the run from the command line and eval.yaml, then execute it
+    in case mode (once per case) or batch mode (once for every case)."""
+    args = _parse_args()
+    _RECONCILE_OPTS.update(strict_cost=args.strict_cost, strict_routing=args.strict_routing,
+                           allow_estimate=args.allow_estimate)
+
+    config, output_dir = _load_config_and_run_dir(args)
+
+    # Determine if prompt mode (execution.prompt is set)
+    is_prompt_mode = config.is_prompt_mode()
+    # Multi-step: execution.steps drives per-step targets; no single skill.
+    is_multi_step = bool(config.execution.steps)
+
+    target = _resolve_target(args, config, is_prompt_mode, is_multi_step)
+    model, subagent_model = _resolve_models(args, config)
+    _claim_run_dir(output_dir)
+    skill_args = _resolve_skill_args(args, config, is_prompt_mode, is_multi_step)
+    agent, runner_cls = _select_runner_cls(args, config)
+
+    plan, session = _open_provider_session(config, args, agent, output_dir)
+    try:
         mlflow_experiment = args.mlflow_experiment or config.mlflow.experiment
         effort = args.effort or config.runner.effort
 
         # Honor user-authored permissions (allow + deny) in every mode.
-        filtered_permissions = _resolve_permissions(config)
+        runner = _new_runner(runner_cls, config, "eval", subagent_model,
+                             mlflow_experiment, effort,
+                             _resolve_permissions(config))
 
-        runner = runner_cls.from_config(
-            config,
-            log_prefix="eval",
-            subagent_model=subagent_model,
-            mlflow_experiment=mlflow_experiment,
-            mlflow_tracking_uri=config.mlflow.tracking_uri,
-            effort=effort,
-            permissions=filtered_permissions,
-            **_runner_overrides(),
-        )
-
-        # Resolve timeout and budget: CLI override > config > defaults.
-        # Use explicit None checks so that 0 is preserved (an operator who
-        # passes --timeout 0 or sets max_budget_usd: 0 in the config gets
-        # exactly that, not the default).
-        timeout_s = (args.timeout if args.timeout is not None
-                     else config.execution.timeout if config.execution.timeout is not None
-                     else 3600)
-        max_budget = (args.max_budget if args.max_budget is not None
-                      else config.execution.max_budget_usd if config.execution.max_budget_usd is not None
-                      else 100.0)
-
-        # Compose system prompt: runner.system_prompt (if any) + harness prompt.
-        # Skip the harness safety prompt for the opaque CLI runner — it references
-        # tool interception hooks and permission controls that don't exist there.
-        existing_prompt = (config.runner.system_prompt or "").strip()
-        if agent == "cli":
-            system_prompt = existing_prompt or None
-        else:
-            system_prompt = "\n\n".join(p for p in [existing_prompt, _HARNESS_SYSTEM_PROMPT] if p)
+        timeout_s, max_budget = _resolve_limits(args, config)
+        system_prompt = _compose_system_prompt(config, agent)
 
         # Capture user-facing eval parameters that defined this run, for the report.
         eval_params = _build_eval_params(args, config, skill_args, max_budget, timeout_s, effort,
@@ -925,73 +1094,9 @@ def main():
                               target=target)
             return
 
-        # ── Batch execution (below) ──────────────────────────────────────
-        exec_label = f"/{target} {skill_args}" if target else skill_args
-        print(f"Executing: {exec_label}", file=sys.stderr)
-        print(f"Agent: {runner.name} | Model: {model}", file=sys.stderr)
-        print(f"Workspace: {args.workspace}", file=sys.stderr)
-
-        # Build hook environment for batch mode
-        run_id = args.run_id or ""
-        hook_env = build_hook_env(
-            workspace=args.workspace,
-            run_id=run_id,
-            config_path=str(Path(args.config).resolve()),
-            project_root=str(Path.cwd()),
-            model=model,
-            plan=plan, run_dir=output_dir,
-        )
-        log_dir = output_dir / "hooks"
-
-        try:
-            # Run before_all hooks and collect outputs
-            global_hook_outputs = {}
-            if config.hooks.before_all:
-                print("Running before_all hooks...", file=sys.stderr)
-                run_hooks(config.hooks.before_all, env=hook_env,
-                          cwd=Path.cwd(), log_dir=log_dir,
-                          phase_name="before_all")
-                global_hook_outputs = collect_hook_outputs(
-                    Path(args.workspace),
-                    trusted_path=hook_output_path(log_dir, "before_all"))
-
-            save_hook_data(output_dir, global_hook_outputs.get("data"))
-
-            # Set MLflow environment in the workspace settings
-            if mlflow_experiment:
-                from agent_eval.mlflow.experiment import inject_tracing_env
-                inject_tracing_env(args.workspace, project_root=Path.cwd(),
-                                   tracking_uri=config.mlflow.tracking_uri,
-                                   experiment_name=mlflow_experiment)
-
-            workspace_settings = Path(args.workspace) / ".claude" / "settings.json"
-            settings_path = workspace_settings if workspace_settings.exists() else None
-
-            _bind_provider(runner)
-            result = _sanitize_run_result(runner.execute(
-                target=target,
-                args=skill_args,
-                workspace=Path(args.workspace),
-                model=model,
-                settings_path=settings_path,
-                system_prompt=system_prompt,
-                max_budget_usd=max_budget,
-                timeout_s=timeout_s,
-                extra_env=global_hook_outputs.get("env") or None,
-            ))
-
-            exit_code = _save_result(result, args, output_dir, runner, model, eval_params=eval_params)
-
-            # Copy batch input files to output dir for MLflow artifact logging.
-            _copy_input_files_batch(Path(args.workspace), output_dir)
-
-            sys.exit(exit_code)
-        finally:
-            if config.hooks.after_all:
-                print("Running after_all hooks...", file=sys.stderr)
-                run_hooks_safe(config.hooks.after_all, env=hook_env,
-                               cwd=Path.cwd(), log_dir=log_dir,
-                               phase_name="after_all")
+        _execute_batch(args, config, runner, output_dir, target, skill_args,
+                       model, mlflow_experiment, system_prompt, max_budget,
+                       timeout_s, eval_params, plan)
     finally:
         if session is not None:
             session.close()
@@ -1493,6 +1598,25 @@ def _aggregate_step_metrics(step_metrics):
     }
 
 
+def _failed_case_payload(error):
+    """Per-case result for a case that produced no RunResult (it never ran,
+    or crashed before one existed): a failing exit code, no usage, and
+    ``error``."""
+    return {
+        "exit_code": 1,
+        "duration_s": 0,
+        "token_usage": None,
+        "cost_usd": None,
+        "permission_denials": [],  # no RunResult, so nothing was denied
+        "num_turns": None,
+        "per_model_usage": None,
+        "per_model_turns": None,
+        "error": error,
+        "message_ids": [],
+        "generation_ids": [],
+    }
+
+
 def _unrunnable_case_result(output_dir, case_id, reason, total_cases, index):
     """Record a selected case that could not run as a failed case result.
 
@@ -1506,21 +1630,115 @@ def _unrunnable_case_result(output_dir, case_id, reason, total_cases, index):
           file=sys.stderr)
     case_output = output_dir / "cases" / case_id
     case_output.mkdir(parents=True, exist_ok=True)
-    failed_result = {
-        "exit_code": 1,
-        "duration_s": 0,
-        "token_usage": None,
-        "cost_usd": None,
-        "permission_denials": [],  # case never ran
-        "num_turns": None,
-        "per_model_usage": None,
-        "per_model_turns": None,
-        "error": reason,
-        "message_ids": [],
-        "generation_ids": [],
-    }
+    failed_result = _failed_case_payload(reason)
     # run_result write-site 11: case mode, selected case could not run
     return write_run_result(case_output / "run_result.json", failed_result)
+
+
+def _resolve_case_args(case_ws, template):
+    """Resolve ``template`` against the case's input.yaml (returned as is
+    when the template is empty or the input is missing or not a mapping)."""
+    import yaml as _yaml
+
+    case_args = template
+    input_path = case_ws / "input.yaml"
+    if input_path.exists() and case_args:
+        case_data = _yaml.safe_load(input_path.read_text()) or {}
+        if isinstance(case_data, dict):
+            case_args = _resolve_arguments(case_args, case_data)
+    return case_args
+
+
+def _write_logs(directory, result):
+    """Write ``result``'s non-empty stdout/stderr as stdout.log/stderr.log."""
+    if result.stdout:
+        (directory / "stdout.log").write_text(result.stdout)
+    if result.stderr:
+        (directory / "stderr.log").write_text(result.stderr)
+
+
+def _copy_case_input(case_ws, case_output):
+    """Copy the case's input.yaml, rejecting symlinks to prevent CWE-59
+    (path traversal)."""
+    input_path = case_ws / "input.yaml"
+    if input_path.exists() and not input_path.is_symlink():
+        shutil.copy2(input_path, case_output / "input.yaml")
+
+
+def _copy_subagent_transcripts(case_ws, case_output):
+    """Copy subagent transcripts (reject symlinks to prevent CWE-59)."""
+    ws_subagents = case_ws / "subagents"
+    if ws_subagents.exists() and ws_subagents.is_dir():
+        out_subagents = case_output / "subagents"
+        out_subagents.mkdir(exist_ok=True)
+        for f in ws_subagents.iterdir():
+            if f.is_file() and not f.is_symlink() and f.suffix == ".jsonl":
+                shutil.copy2(f, out_subagents / f.name)
+
+
+def _publish_case_artifacts(case_ws, case_output, result, merged_hook_data):
+    """Write ``result``'s logs to the case workspace output (for collect.py
+    and judges) and to the run's case directory (for instant access), then
+    save the hook output data for judges and copy the case input and
+    subagent transcripts."""
+    ws_output = case_ws / "output"
+    ws_output.mkdir(parents=True, exist_ok=True)
+    _write_logs(ws_output, result)
+
+    case_output.mkdir(parents=True, exist_ok=True)
+    _write_logs(case_output, result)
+
+    save_hook_data(case_output, merged_hook_data)
+    _copy_case_input(case_ws, case_output)
+    _copy_subagent_transcripts(case_ws, case_output)
+
+
+def _record_repo_modifications(case_ws, case_id, repo_before, repo_after):
+    """Report a case that changed the repo's ``git status`` and save the
+    evidence to ``repo_modifications.txt``. Returns True when it did."""
+    repo_dirty = repo_before != repo_after
+    if repo_dirty:
+        modified_files = [line for line in repo_after.split('\n')
+                          if line and line not in repo_before.split('\n')]
+        print(f"    ERROR: {case_id} modified repo:", file=sys.stderr)
+        for line in modified_files[:5]:
+            print(f"      {line}", file=sys.stderr)
+        # Save evidence. The caller records this case as a failed
+        # (repo-modified) result and continues — a single case violating the
+        # read-only contract must not abort the whole run and discard the
+        # other cases' results.
+        (case_ws / "repo_modifications.txt").write_text(
+            f"BEFORE:\n{repo_before}\n\nAFTER:\n{repo_after}\n"
+        )
+    return repo_dirty
+
+
+def _collect_in_repo_outputs(case_ws, output_dir, case_id, result):
+    """Write the logs to the case workspace output, then copy it, the case
+    input and subagent transcripts into the run's case directory.
+
+    Returns the run's case directory.
+    """
+    # Write stdout/stderr to workspace output (for collect.py and judges)
+    ws_output = case_ws / "output"
+    ws_output.mkdir(parents=True, exist_ok=True)
+    _write_logs(ws_output, result)
+
+    # Collect outputs to run directory
+    case_output = output_dir / "cases" / case_id
+    case_output.mkdir(parents=True, exist_ok=True)
+
+    _copy_case_input(case_ws, case_output)
+
+    # Copy all outputs from case workspace (including stdout/stderr we just wrote)
+    # Reject symlinks to prevent CWE-59 (arbitrary file disclosure)
+    if ws_output.exists():
+        for item in ws_output.iterdir():
+            if item.is_file() and not item.is_symlink():
+                shutil.copy2(item, case_output / item.name)
+
+    _copy_subagent_transcripts(case_ws, case_output)
+    return case_output
 
 
 def _run_single_case_in_repo(runner, skill_name, case_ws, output_dir,
@@ -1534,7 +1752,6 @@ def _run_single_case_in_repo(runner, skill_name, case_ws, output_dir,
     recorded as a failed case result, never dropped.
     """
     import yaml as _yaml
-    import subprocess
 
     if not case_ws.exists():
         return case_ws.name, _unrunnable_case_result(
@@ -1552,34 +1769,14 @@ def _run_single_case_in_repo(runner, skill_name, case_ws, output_dir,
     case_id = meta["case_id"]
     repo_cwd = Path(meta["repo_cwd"])
 
-    # Resolve git (raises RuntimeError if not found)
-    git_bin = _resolve_git()
+    # Snapshot repo state before execution (raises RuntimeError if git is
+    # not found)
+    repo_before = _snapshot_repo_state(repo_cwd)
 
-    # Snapshot repo state before execution
-    repo_before = subprocess.run(
-        [git_bin, "status", "--porcelain"],
-        cwd=repo_cwd,
-        capture_output=True,
-        text=True,
-        check=True
-    ).stdout
-
-    # Resolve arguments
-    case_args = skill_args_template
-    input_path = case_ws / "input.yaml"
-    if input_path.exists() and case_args:
-        case_data = _yaml.safe_load(input_path.read_text()) or {}
-        if isinstance(case_data, dict):
-            case_args = _resolve_arguments(case_args, case_data)
-
-    if mlflow_experiment:
-        from agent_eval.mlflow.experiment import inject_tracing_env
-        inject_tracing_env(str(case_ws), project_root=repo_cwd,
-                           tracking_uri=mlflow_tracking_uri,
-                           experiment_name=mlflow_experiment)
-
-    case_settings = case_ws / ".claude" / "settings.json"
-    settings_path = case_settings if case_settings.exists() else None
+    case_args = _resolve_case_args(case_ws, skill_args_template)
+    _inject_tracing(str(case_ws), repo_cwd, mlflow_experiment,
+                    mlflow_tracking_uri)
+    settings_path = _settings_path(case_ws)
 
     exec_label = f"/{skill_name} {case_args}" if skill_name else case_args
     print(f"  [{index}/{total_cases}] {case_id}: {exec_label}",
@@ -1599,60 +1796,11 @@ def _run_single_case_in_repo(runner, skill_name, case_ws, output_dir,
     ))
 
     # Verify repo wasn't modified
-    repo_after = subprocess.run(
-        [git_bin, "status", "--porcelain"],
-        cwd=repo_cwd,
-        capture_output=True,
-        text=True,
-        check=True
-    ).stdout
+    repo_after = _snapshot_repo_state(repo_cwd)
+    repo_dirty = _record_repo_modifications(case_ws, case_id, repo_before,
+                                            repo_after)
 
-    repo_dirty = repo_before != repo_after
-    if repo_dirty:
-        modified_files = [line for line in repo_after.split('\n')
-                          if line and line not in repo_before.split('\n')]
-        print(f"    ERROR: {case_id} modified repo:", file=sys.stderr)
-        for line in modified_files[:5]:
-            print(f"      {line}", file=sys.stderr)
-        # Save evidence. Record this case as a failed (repo-modified) result
-        # below and continue — a single case violating the read-only contract
-        # must not abort the whole run and discard the other cases' results.
-        (case_ws / "repo_modifications.txt").write_text(
-            f"BEFORE:\n{repo_before}\n\nAFTER:\n{repo_after}\n"
-        )
-
-    # Write stdout/stderr to workspace output (for collect.py and judges)
-    ws_output = case_ws / "output"
-    ws_output.mkdir(parents=True, exist_ok=True)
-
-    if result.stdout:
-        (ws_output / "stdout.log").write_text(result.stdout)
-    if result.stderr:
-        (ws_output / "stderr.log").write_text(result.stderr)
-
-    # Collect outputs to run directory
-    case_output = output_dir / "cases" / case_id
-    case_output.mkdir(parents=True, exist_ok=True)
-
-    # Copy input.yaml, rejecting symlinks to prevent CWE-59 (path traversal)
-    if input_path.exists() and not input_path.is_symlink():
-        shutil.copy2(input_path, case_output / "input.yaml")
-
-    # Copy all outputs from case workspace (including stdout/stderr we just wrote)
-    # Reject symlinks to prevent CWE-59 (arbitrary file disclosure)
-    if ws_output.exists():
-        for item in ws_output.iterdir():
-            if item.is_file() and not item.is_symlink():
-                shutil.copy2(item, case_output / item.name)
-
-    # Copy subagent transcripts (reject symlinks to prevent CWE-59)
-    ws_subagents = case_ws / "subagents"
-    if ws_subagents.exists() and ws_subagents.is_dir():
-        out_subagents = case_output / "subagents"
-        out_subagents.mkdir(exist_ok=True)
-        for f in ws_subagents.iterdir():
-            if f.is_file() and not f.is_symlink() and f.suffix == ".jsonl":
-                shutil.copy2(f, out_subagents / f.name)
+    case_output = _collect_in_repo_outputs(case_ws, output_dir, case_id, result)
 
     case_result = result.to_case_result()
     if repo_dirty:
@@ -1664,7 +1812,7 @@ def _run_single_case_in_repo(runner, skill_name, case_ws, output_dir,
     case_result = write_run_result(case_output / "run_result.json", case_result)
 
     status = "OK" if result.exit_code == 0 else f"FAIL (exit {result.exit_code})"
-    if repo_before != repo_after:
+    if repo_dirty:
         status += " [REPO MODIFIED]"
     print(f"    → {case_id}: {status} | {result.duration_s:.0f}s | "
           f"{_cost_label(case_result.get('cost_usd'), case_result.get('cost_source'), case_result.get('cost_usd_estimate'))}",
@@ -1710,6 +1858,64 @@ def _apply_hook_results(case_result, hook_results, output_dir):
     return case_result
 
 
+def _case_hook_env(config, hook_env, case_id, case_ws):
+    """The run-level hook environment plus the case's own variables."""
+    dataset_path = config.dataset.path
+    case_source_dir = (str(config.resolve_path(dataset_path) / case_id)
+                       if dataset_path else "")
+    return {
+        **hook_env,
+        "CASE_ID": case_id,
+        "CASE_WORKSPACE": str(case_ws.resolve()),
+        "CASE_SOURCE_DIR": case_source_dir,
+        "CASE_INPUT": str((case_ws / "input.yaml").resolve()),
+    }
+
+
+def _run_before_each(config, case_hook_env, case_ws, log_dir, case_id,
+                     hook_results, global_hook_outputs):
+    """Run before_each hooks and merge their outputs over the before_all
+    ones (the case wins). The merged ``env`` is also added to
+    ``case_hook_env`` in place, so after_each sees it.
+
+    Returns ``(merged_env, merged_hook_data)``.
+    """
+    if config.hooks.before_each:
+        run_hooks(config.hooks.before_each, env=case_hook_env,
+                  cwd=case_ws, log_dir=log_dir,
+                  phase_name="before_each", case_id=case_id,
+                  results=hook_results.setdefault("before_each", []))
+
+    # Collect hook outputs and merge with global
+    case_outputs = collect_hook_outputs(
+        case_ws,
+        trusted_path=hook_output_path(log_dir, "before_each", case_id))
+    global_env = (global_hook_outputs or {}).get("env", {})
+    case_env = case_outputs.get("env", {})
+    merged_env = {**global_env, **case_env}
+
+    if merged_env:
+        case_hook_env.update({k: str(v) for k, v in merged_env.items()})
+
+    global_data = (global_hook_outputs or {}).get("data", {})
+    case_data_out = case_outputs.get("data", {})
+    merged_hook_data = {**global_data, **case_data_out}
+    return merged_env, merged_hook_data
+
+
+def _run_after_each(config, case_hook_env, case_ws, log_dir, case_id,
+                    hook_results, merged_hook_data):
+    """Run after_each hooks (guaranteed, like after_all — callers run this
+    in a finally), record their results in ``hook_results`` and merge their
+    ``data`` into the case's hook data. Returns the merged hook data."""
+    hook_results["after_each"] = run_hooks_safe(
+        config.hooks.after_each, env=case_hook_env,
+        cwd=case_ws, log_dir=log_dir,
+        phase_name="after_each", case_id=case_id)
+    return _merge_after_each_outputs(case_ws, merged_hook_data, log_dir,
+                                     case_id)
+
+
 def _run_single_case(runner, skill_name, case_id, case_ws, output_dir,
                      skill_args_template, model, mlflow_experiment,
                      mlflow_tracking_uri, system_prompt, max_budget, timeout_s,
@@ -1721,8 +1927,6 @@ def _run_single_case(runner, skill_name, case_id, case_ws, output_dir,
     Returns (case_id, result_dict). A missing workspace is recorded as a
     failed case result, never dropped.
     """
-    import yaml as _yaml
-
     if not case_ws.exists():
         return case_id, _unrunnable_case_result(
             output_dir, case_id, f"workspace missing: {case_ws}",
@@ -1738,21 +1942,10 @@ def _run_single_case(runner, skill_name, case_id, case_ws, output_dir,
             global_hook_outputs=global_hook_outputs,
             subagent_model=subagent_model)
 
-    case_args = skill_args_template
-    input_path = case_ws / "input.yaml"
-    if input_path.exists() and case_args:
-        case_data = _yaml.safe_load(input_path.read_text()) or {}
-        if isinstance(case_data, dict):
-            case_args = _resolve_arguments(case_args, case_data)
-
-    if mlflow_experiment:
-        from agent_eval.mlflow.experiment import inject_tracing_env
-        inject_tracing_env(str(case_ws), project_root=Path.cwd(),
-                           tracking_uri=mlflow_tracking_uri,
-                           experiment_name=mlflow_experiment)
-
-    case_settings = case_ws / ".claude" / "settings.json"
-    settings_path = case_settings if case_settings.exists() else None
+    case_args = _resolve_case_args(case_ws, skill_args_template)
+    _inject_tracing(str(case_ws), Path.cwd(), mlflow_experiment,
+                    mlflow_tracking_uri)
+    settings_path = _settings_path(case_ws)
 
     exec_label = f"/{skill_name} {case_args}" if skill_name else case_args
     print(f"  [{index}/{total_cases}] {case_id}: {exec_label}",
@@ -1761,6 +1954,7 @@ def _run_single_case(runner, skill_name, case_id, case_ws, output_dir,
     # Per-case hooks: build case-specific env, run before_each/after_each.
     # The entire block is wrapped in try/finally so that after_each cleanup
     # hooks fire even if before_each or run_skill raises.
+    log_dir = output_dir / "hooks"
     case_hook_env = None
     merged_hook_data = {}
     merged_env = {}
@@ -1769,36 +1963,10 @@ def _run_single_case(runner, skill_name, case_id, case_ws, output_dir,
     error_msg = ""
     try:
         if config and config.hooks and hook_env:
-            dataset_path = config.dataset.path
-            case_source_dir = str(config.resolve_path(dataset_path) / case_id) if dataset_path else ""
-            case_hook_env = {
-                **hook_env,
-                "CASE_ID": case_id,
-                "CASE_WORKSPACE": str(case_ws.resolve()),
-                "CASE_SOURCE_DIR": case_source_dir,
-                "CASE_INPUT": str((case_ws / "input.yaml").resolve()),
-            }
-            log_dir = output_dir / "hooks"
-            if config.hooks.before_each:
-                run_hooks(config.hooks.before_each, env=case_hook_env,
-                          cwd=case_ws, log_dir=log_dir,
-                          phase_name="before_each", case_id=case_id,
-                          results=hook_results.setdefault("before_each", []))
-
-            # Collect hook outputs and merge with global
-            case_outputs = collect_hook_outputs(
-                case_ws,
-                trusted_path=hook_output_path(log_dir, "before_each", case_id))
-            global_env = (global_hook_outputs or {}).get("env", {})
-            case_env = case_outputs.get("env", {})
-            merged_env = {**global_env, **case_env}
-
-            if merged_env:
-                case_hook_env.update({k: str(v) for k, v in merged_env.items()})
-
-            global_data = (global_hook_outputs or {}).get("data", {})
-            case_data_out = case_outputs.get("data", {})
-            merged_hook_data = {**global_data, **case_data_out}
+            case_hook_env = _case_hook_env(config, hook_env, case_id, case_ws)
+            merged_env, merged_hook_data = _run_before_each(
+                config, case_hook_env, case_ws, log_dir, case_id,
+                hook_results, global_hook_outputs)
 
         _bind_provider(runner, case_id)
         result = _sanitize_run_result(runner.execute(
@@ -1817,69 +1985,22 @@ def _run_single_case(runner, skill_name, case_id, case_ws, output_dir,
         result = None
         error_msg = str(exc)
     finally:
-        # Run after_each hooks (guaranteed, like after_all)
         if config and config.hooks and config.hooks.after_each and case_hook_env:
-            log_dir = output_dir / "hooks"
-            hook_results["after_each"] = run_hooks_safe(
-                config.hooks.after_each, env=case_hook_env,
-                cwd=case_ws, log_dir=log_dir,
-                phase_name="after_each", case_id=case_id)
-            merged_hook_data = _merge_after_each_outputs(
-                case_ws, merged_hook_data, log_dir, case_id)
+            merged_hook_data = _run_after_each(
+                config, case_hook_env, case_ws, log_dir, case_id,
+                hook_results, merged_hook_data)
 
+    case_output = output_dir / "cases" / case_id
     if result is None:
-        case_output = output_dir / "cases" / case_id
         case_output.mkdir(parents=True, exist_ok=True)
         save_hook_data(case_output, merged_hook_data)
-        failed_result = {
-            "exit_code": 1,
-            "duration_s": 0,
-            "token_usage": None,
-            "cost_usd": None,
-            "permission_denials": [],  # case crashed before a result existed
-            "num_turns": None,
-            "per_model_usage": None,
-            "per_model_turns": None,
-            "error": error_msg,
-            "message_ids": [],
-            "generation_ids": [],
-        }
+        failed_result = _failed_case_payload(error_msg)
         _apply_hook_results(failed_result, hook_results, output_dir)
         # run_result write-site 2: case mode, runner exception (crash path)
         failed_result = write_run_result(case_output / "run_result.json", failed_result)
         return case_id, failed_result
 
-    # Write stdout/stderr to workspace output (for collect.py and judges)
-    ws_output = case_ws / "output"
-    ws_output.mkdir(parents=True, exist_ok=True)
-
-    if result.stdout:
-        (ws_output / "stdout.log").write_text(result.stdout)
-    if result.stderr:
-        (ws_output / "stderr.log").write_text(result.stderr)
-
-    # Also write immediately to case output for instant access
-    case_output = output_dir / "cases" / case_id
-    case_output.mkdir(parents=True, exist_ok=True)
-
-    if result.stdout:
-        (case_output / "stdout.log").write_text(result.stdout)
-    if result.stderr:
-        (case_output / "stderr.log").write_text(result.stderr)
-
-    # Save hook output data for judges
-    save_hook_data(case_output, merged_hook_data)
-
-    if input_path.exists() and not input_path.is_symlink():
-        shutil.copy2(input_path, case_output / "input.yaml")
-
-    ws_subagents = case_ws / "subagents"
-    if ws_subagents.exists() and ws_subagents.is_dir():
-        out_subagents = case_output / "subagents"
-        out_subagents.mkdir(exist_ok=True)
-        for f in ws_subagents.iterdir():
-            if f.is_file() and not f.is_symlink() and f.suffix == ".jsonl":
-                shutil.copy2(f, out_subagents / f.name)
+    _publish_case_artifacts(case_ws, case_output, result, merged_hook_data)
 
     case_result = result.to_case_result()
     _apply_hook_results(case_result, hook_results, output_dir)
@@ -1897,6 +2018,169 @@ def _run_single_case(runner, skill_name, case_id, case_ws, output_dir,
     return case_id, case_result
 
 
+def _load_case_input(case_ws):
+    """The case's input.yaml as a dict ({} when missing or not a mapping)."""
+    import yaml as _yaml
+
+    input_path = case_ws / "input.yaml"
+    if input_path.exists():
+        loaded = _yaml.safe_load(input_path.read_text()) or {}
+        if isinstance(loaded, dict):
+            return loaded
+    return {}
+
+
+def _step_runner(step, step_id, runner, config, case_id, subagent_model,
+                 mlflow_experiment, mlflow_tracking_uri):
+    """The runner one step executes with: a fresh instance for a step that
+    declares its own ``runner:``, else the case's ``runner``. Raises
+    ValueError for a step runner that is unknown or cannot honor the
+    config."""
+    if not getattr(step, "runner", None):
+        return runner
+    rtype = step.runner.type
+    if rtype not in RUNNERS:
+        raise ValueError(
+            f"step '{step_id}': unknown runner '{rtype}'. "
+            f"Available: {list(RUNNERS)}")
+    step_cfg = copy.copy(config)
+    step_cfg.runner = step.runner
+    if rtype in {"codex", "cursor", "fullsend"}:
+        if config.inputs.tools:
+            raise ValueError(
+                f"runner '{rtype}' does not support inputs.tools "
+                "interception")
+        if (rtype in {"codex", "fullsend"}
+                and step.runner.workspace_mode == "repo"):
+            raise ValueError(
+                f"runner '{rtype}' does not support "
+                "workspace_mode: repo")
+    return RUNNERS[rtype].from_config(
+        step_cfg, log_prefix=f"eval:{case_id}",
+        subagent_model=subagent_model,
+        mlflow_experiment=mlflow_experiment,
+        mlflow_tracking_uri=mlflow_tracking_uri,
+        permissions=_resolve_permissions(config),
+        effort=step.runner.effort,
+        **_runner_overrides())
+
+
+def _step_hook_env(case_hook_env, step_id, step_index, step_env):
+    """The case hook environment plus the step's variables and resolved
+    ``env`` (None when the case runs no hooks)."""
+    if case_hook_env is None:
+        return None
+    step_hook_env = {**case_hook_env, "STEP_ID": step_id,
+                     "STEP_INDEX": str(step_index)}
+    step_hook_env.update(
+        {k: str(v) for k, v in step_env.items() if v is not None})
+    return step_hook_env
+
+
+def _run_before_step(config, step_hook_env, case_ws, log_dir, step_id,
+                     case_id, step_env):
+    """Run before_step hooks; an ``env`` they emit through the trusted
+    output path is added to ``step_env`` in place."""
+    run_hooks(config.hooks.before_step, env=step_hook_env,
+              cwd=case_ws, log_dir=log_dir,
+              phase_name=f"before_step:{step_id}",
+              case_id=case_id)
+    # Runs between agent turns, so `case_ws` is no longer
+    # harness-only. The cwd fallback stays for hooks that
+    # predate HOOK_OUTPUT_ENV — but what it yields goes into
+    # the NEXT step's environment, so `env` is honoured only
+    # from the path the agent cannot write.
+    hout, src = collect_hook_outputs_with_source(
+        case_ws, trusted_path=hook_output_path(
+            log_dir, f"before_step:{step_id}", case_id))
+    if hout.get("env") and src == "trusted":
+        step_env.update(
+            {k: str(v) for k, v in hout["env"].items()})
+    elif hout.get("env"):
+        print(f"  before_step:{step_id}: ignoring `env` from "
+              f"{case_ws}/.hook-outputs.yaml — the agent can "
+              f"write there; use $AGENT_EVAL_HOOK_OUTPUT",
+              file=sys.stderr)
+
+
+def _execute_step(config, step, step_runner, step_target, resolved, *,
+                  case_ws, case_id, step_id, model, settings_path,
+                  system_prompt, max_budget, timeout_s, step_env,
+                  step_hook_env, log_dir):
+    """Run one step's agent invocation, wrapped in its before_step and
+    after_step hooks (after_step runs even when the step raises).
+
+    Returns the step's sanitized RunResult.
+    """
+    step_result = None
+    try:
+        if step_hook_env is not None and config.hooks.before_step:
+            _run_before_step(config, step_hook_env, case_ws, log_dir,
+                             step_id, case_id, step_env)
+        step_system_prompt = system_prompt
+        if getattr(step, "runner", None) and step.runner.system_prompt:
+            # Same precedence Harbor task generation applies: a
+            # per-step runner override wins over the eval default.
+            step_system_prompt = step.runner.system_prompt
+        _bind_provider(step_runner, case_id, step_id)
+        step_result = _sanitize_run_result(step_runner.execute(
+            target=step_target,
+            args=resolved,
+            workspace=case_ws,
+            model=model,
+            settings_path=settings_path,
+            system_prompt=step_system_prompt,
+            max_budget_usd=max_budget,
+            timeout_s=timeout_s,
+            extra_env=step_env or None,
+        ))
+    finally:
+        if step_hook_env is not None and config.hooks.after_step:
+            ec = (str(step_result.exit_code)
+                  if step_result is not None else "1")
+            run_hooks_safe(
+                config.hooks.after_step,
+                env={**step_hook_env, "STEP_EXIT_CODE": ec},
+                cwd=case_ws, log_dir=log_dir,
+                phase_name=f"after_step:{step_id}", case_id=case_id)
+    return step_result
+
+
+def _step_metrics(step_result):
+    """One step's metrics, as recorded under the case result's ``steps``."""
+    return {
+        "exit_code": step_result.exit_code,
+        "duration_s": round(step_result.duration_s, 1),
+        "token_usage": step_result.token_usage,
+        "cost_usd": step_result.cost_usd,
+        "num_turns": step_result.num_turns,
+        "per_model_usage": step_result.per_model_usage,
+        "per_model_turns": step_result.per_model_turns,
+        "permission_denials": step_result.permission_denials or [],
+        "message_ids": step_result.message_ids or [],
+        "generation_ids": step_result.generation_ids or [],
+        "cost_source": step_result.cost_source,
+        "error_class": step_result.error_class,
+        "budget": step_result.budget,
+    }
+
+
+def _multi_step_failed_payload(error_msg, step_metrics):
+    """Case result for a multi-step case where no step produced a result,
+    keeping the metrics of any steps that did run."""
+    return {
+        "exit_code": 1, "duration_s": 0, "token_usage": None,
+        "cost_usd": None, "num_turns": None, "per_model_usage": None,
+        "per_model_turns": None, "error": error_msg,
+        "permission_denials": [],  # case crashed before a result existed
+        "steps": step_metrics or None,
+        "message_ids": sorted({i for m in (step_metrics or {}).values()
+                               for i in (m.get("message_ids") or [])}),
+        "generation_ids": sorted({i for m in (step_metrics or {}).values()
+                                  for i in (m.get("generation_ids") or [])}),
+    }
+
+
 def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
                          mlflow_experiment, mlflow_tracking_uri, system_prompt,
                          max_budget, timeout_s, total_cases, index, config,
@@ -1910,24 +2194,11 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
     the roll-up.  before_each/after_each wrap the whole case; before_step/
     after_step wrap each step.  Thread-safe: all I/O is case-specific.
     """
-    import yaml as _yaml
-
     steps = config.execution.steps
-    case_data = {}
-    input_path = case_ws / "input.yaml"
-    if input_path.exists():
-        loaded = _yaml.safe_load(input_path.read_text()) or {}
-        if isinstance(loaded, dict):
-            case_data = loaded
-
-    if mlflow_experiment:
-        from agent_eval.mlflow.experiment import inject_tracing_env
-        inject_tracing_env(str(case_ws), project_root=Path.cwd(),
-                           tracking_uri=mlflow_tracking_uri,
-                           experiment_name=mlflow_experiment)
-
-    case_settings = case_ws / ".claude" / "settings.json"
-    settings_path = case_settings if case_settings.exists() else None
+    case_data = _load_case_input(case_ws)
+    _inject_tracing(str(case_ws), Path.cwd(), mlflow_experiment,
+                    mlflow_tracking_uri)
+    settings_path = _settings_path(case_ws)
 
     log_dir = output_dir / "hooks"
     case_output = output_dir / "cases" / case_id
@@ -1946,30 +2217,10 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
 
     try:
         if has_hooks:
-            dataset_path = config.dataset.path
-            case_source_dir = (str(config.resolve_path(dataset_path) / case_id)
-                               if dataset_path else "")
-            case_hook_env = {
-                **hook_env,
-                "CASE_ID": case_id,
-                "CASE_WORKSPACE": str(case_ws.resolve()),
-                "CASE_SOURCE_DIR": case_source_dir,
-                "CASE_INPUT": str((case_ws / "input.yaml").resolve()),
-            }
-            if config.hooks.before_each:
-                run_hooks(config.hooks.before_each, env=case_hook_env,
-                          cwd=case_ws, log_dir=log_dir,
-                          phase_name="before_each", case_id=case_id,
-                          results=hook_results.setdefault("before_each", []))
-            case_outputs = collect_hook_outputs(
-                case_ws,
-                trusted_path=hook_output_path(log_dir, "before_each", case_id))
-            base_env = {**(global_hook_outputs or {}).get("env", {}),
-                        **case_outputs.get("env", {})}
-            if base_env:
-                case_hook_env.update({k: str(v) for k, v in base_env.items()})
-            merged_hook_data = {**(global_hook_outputs or {}).get("data", {}),
-                                **case_outputs.get("data", {})}
+            case_hook_env = _case_hook_env(config, hook_env, case_id, case_ws)
+            base_env, merged_hook_data = _run_before_each(
+                config, case_hook_env, case_ws, log_dir, case_id,
+                hook_results, global_hook_outputs)
 
         for si, step in enumerate(steps, 1):
             step_id = step.id or f"step-{si}"
@@ -1982,45 +2233,16 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
             step_env = dict(base_env)
             step_env.update(_resolve_step_env(step.env))
 
-            step_runner = runner
-            if getattr(step, "runner", None):
-                rtype = step.runner.type
-                if rtype not in RUNNERS:
-                    raise ValueError(
-                        f"step '{step_id}': unknown runner '{rtype}'. "
-                        f"Available: {list(RUNNERS)}")
-                step_cfg = copy.copy(config)
-                step_cfg.runner = step.runner
-                if rtype in {"codex", "cursor", "fullsend"}:
-                    if config.inputs.tools:
-                        raise ValueError(
-                            f"runner '{rtype}' does not support inputs.tools "
-                            "interception")
-                    if (rtype in {"codex", "fullsend"}
-                            and step.runner.workspace_mode == "repo"):
-                        raise ValueError(
-                            f"runner '{rtype}' does not support "
-                            "workspace_mode: repo")
-                step_runner = RUNNERS[rtype].from_config(
-                    step_cfg, log_prefix=f"eval:{case_id}",
-                    subagent_model=subagent_model,
-                    mlflow_experiment=mlflow_experiment,
-                    mlflow_tracking_uri=mlflow_tracking_uri,
-                    permissions=_resolve_permissions(config),
-                    effort=step.runner.effort,
-                    **_runner_overrides())
+            step_runner = _step_runner(step, step_id, runner, config, case_id,
+                                       subagent_model, mlflow_experiment,
+                                       mlflow_tracking_uri)
 
             step_timeout = (step.timeout if step.timeout is not None
                             else timeout_s)
             step_budget = (step.max_budget_usd if step.max_budget_usd is not None
                            else max_budget)
 
-            step_hook_env = None
-            if case_hook_env is not None:
-                step_hook_env = {**case_hook_env, "STEP_ID": step_id,
-                                 "STEP_INDEX": str(si)}
-                step_hook_env.update(
-                    {k: str(v) for k, v in step_env.items() if v is not None})
+            step_hook_env = _step_hook_env(case_hook_env, step_id, si, step_env)
 
             # Log the step target/id only — the resolved args may embed
             # $VAR-expanded secrets or prior-step model output (CWE-532).
@@ -2028,79 +2250,20 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
                   f"({step_id}): {'/' + step_target if step_target else 'prompt'}",
                   file=sys.stderr)
 
-            step_result = None
-            try:
-                if step_hook_env is not None and config.hooks.before_step:
-                    run_hooks(config.hooks.before_step, env=step_hook_env,
-                              cwd=case_ws, log_dir=log_dir,
-                              phase_name=f"before_step:{step_id}",
-                              case_id=case_id)
-                    # Runs between agent turns, so `case_ws` is no longer
-                    # harness-only. The cwd fallback stays for hooks that
-                    # predate HOOK_OUTPUT_ENV — but what it yields goes into
-                    # the NEXT step's environment, so `env` is honoured only
-                    # from the path the agent cannot write.
-                    hout, src = collect_hook_outputs_with_source(
-                        case_ws, trusted_path=hook_output_path(
-                            log_dir, f"before_step:{step_id}", case_id))
-                    if hout.get("env") and src == "trusted":
-                        step_env.update(
-                            {k: str(v) for k, v in hout["env"].items()})
-                    elif hout.get("env"):
-                        print(f"  before_step:{step_id}: ignoring `env` from "
-                              f"{case_ws}/.hook-outputs.yaml — the agent can "
-                              f"write there; use $AGENT_EVAL_HOOK_OUTPUT",
-                              file=sys.stderr)
-                step_system_prompt = system_prompt
-                if getattr(step, "runner", None) and step.runner.system_prompt:
-                    # Same precedence Harbor task generation applies: a
-                    # per-step runner override wins over the eval default.
-                    step_system_prompt = step.runner.system_prompt
-                _bind_provider(step_runner, case_id, step_id)
-                step_result = _sanitize_run_result(step_runner.execute(
-                    target=step_target,
-                    args=resolved,
-                    workspace=case_ws,
-                    model=model,
-                    settings_path=settings_path,
-                    system_prompt=step_system_prompt,
-                    max_budget_usd=step_budget,
-                    timeout_s=step_timeout,
-                    extra_env=step_env or None,
-                ))
-            finally:
-                if step_hook_env is not None and config.hooks.after_step:
-                    ec = (str(step_result.exit_code)
-                          if step_result is not None else "1")
-                    run_hooks_safe(
-                        config.hooks.after_step,
-                        env={**step_hook_env, "STEP_EXIT_CODE": ec},
-                        cwd=case_ws, log_dir=log_dir,
-                        phase_name=f"after_step:{step_id}", case_id=case_id)
+            step_result = _execute_step(
+                config, step, step_runner, step_target, resolved,
+                case_ws=case_ws, case_id=case_id, step_id=step_id,
+                model=model, settings_path=settings_path,
+                system_prompt=system_prompt, max_budget=step_budget,
+                timeout_s=step_timeout, step_env=step_env,
+                step_hook_env=step_hook_env, log_dir=log_dir)
 
             last_result = step_result
             step_dir = case_output / "steps" / step_id
             step_dir.mkdir(parents=True, exist_ok=True)
-            if step_result.stdout:
-                (step_dir / "stdout.log").write_text(step_result.stdout)
-            if step_result.stderr:
-                (step_dir / "stderr.log").write_text(step_result.stderr)
+            _write_logs(step_dir, step_result)
 
-            step_metrics[step_id] = {
-                "exit_code": step_result.exit_code,
-                "duration_s": round(step_result.duration_s, 1),
-                "token_usage": step_result.token_usage,
-                "cost_usd": step_result.cost_usd,
-                "num_turns": step_result.num_turns,
-                "per_model_usage": step_result.per_model_usage,
-                "per_model_turns": step_result.per_model_turns,
-                "permission_denials": step_result.permission_denials or [],
-                "message_ids": step_result.message_ids or [],
-                "generation_ids": step_result.generation_ids or [],
-                "cost_source": step_result.cost_source,
-                "error_class": step_result.error_class,
-                "budget": step_result.budget,
-            }
+            step_metrics[step_id] = _step_metrics(step_result)
             steps_ctx[step_id] = {
                 "output": _extract_last_assistant_text(step_result.stdout),
                 "exit_code": step_result.exit_code,
@@ -2121,52 +2284,20 @@ def _run_multi_step_case(runner, case_id, case_ws, output_dir, model,
         error_msg = str(exc)
     finally:
         if has_hooks and config.hooks.after_each and case_hook_env is not None:
-            hook_results["after_each"] = run_hooks_safe(
-                config.hooks.after_each, env=case_hook_env,
-                cwd=case_ws, log_dir=log_dir,
-                phase_name="after_each", case_id=case_id)
-            merged_hook_data = _merge_after_each_outputs(
-                case_ws, merged_hook_data, log_dir, case_id)
+            merged_hook_data = _run_after_each(
+                config, case_hook_env, case_ws, log_dir, case_id,
+                hook_results, merged_hook_data)
 
     if last_result is None:
         save_hook_data(case_output, merged_hook_data)
-        failed = {
-            "exit_code": 1, "duration_s": 0, "token_usage": None,
-            "cost_usd": None, "num_turns": None, "per_model_usage": None,
-            "per_model_turns": None, "error": error_msg,
-            "permission_denials": [],  # case crashed before a result existed
-            "steps": step_metrics or None,
-            "message_ids": sorted({i for m in (step_metrics or {}).values()
-                                   for i in (m.get("message_ids") or [])}),
-            "generation_ids": sorted({i for m in (step_metrics or {}).values()
-                                      for i in (m.get("generation_ids") or [])}),
-        }
+        failed = _multi_step_failed_payload(error_msg, step_metrics)
         _apply_hook_results(failed, hook_results, output_dir)
         # run_result write-site 4: multi-step, failed result with partial steps
         failed = write_run_result(case_output / "run_result.json", failed)
         return case_id, failed
 
     # Whole-case stdout/stderr = the final step (for collect.py + default judges).
-    ws_output = case_ws / "output"
-    ws_output.mkdir(parents=True, exist_ok=True)
-    if last_result.stdout:
-        (ws_output / "stdout.log").write_text(last_result.stdout)
-        (case_output / "stdout.log").write_text(last_result.stdout)
-    if last_result.stderr:
-        (ws_output / "stderr.log").write_text(last_result.stderr)
-        (case_output / "stderr.log").write_text(last_result.stderr)
-
-    save_hook_data(case_output, merged_hook_data)
-    if input_path.exists() and not input_path.is_symlink():
-        shutil.copy2(input_path, case_output / "input.yaml")
-
-    ws_subagents = case_ws / "subagents"
-    if ws_subagents.exists() and ws_subagents.is_dir():
-        out_subagents = case_output / "subagents"
-        out_subagents.mkdir(exist_ok=True)
-        for f in ws_subagents.iterdir():
-            if f.is_file() and not f.is_symlink() and f.suffix == ".jsonl":
-                shutil.copy2(f, out_subagents / f.name)
+    _publish_case_artifacts(case_ws, case_output, last_result, merged_hook_data)
 
     case_result = _aggregate_step_metrics(step_metrics)
     case_result["steps"] = step_metrics
@@ -2255,250 +2386,225 @@ def _merge_input_overrides(input_path, overrides):
     input_path.write_text(_yaml.safe_dump(data, default_flow_style=False, sort_keys=False))
 
 
-def _execute_per_case(args, config, runner, runner_cls,
-                      output_dir, max_budget, timeout_s,
-                      model, mlflow_experiment, system_prompt="",
-                      skill_args_template=None, eval_params=None,
-                      parallelism=None, effort=None, subagent_model=None,
-                      target=None):
-    """Execute the skill once per case with case-specific arguments."""
+def _case_id(entry):
+    """A case_order.yaml entry's case id (a bare id or a ``case_id`` mapping)."""
+    return entry if isinstance(entry, str) else entry["case_id"]
+
+
+def _load_case_order(workspace):
+    """The workspace's case_order.yaml; exit 1 when it is missing."""
     import yaml as _yaml
 
-    if skill_args_template is None:
-        skill_args_template = config.execution.arguments
-
-    workspace = Path(args.workspace)
     case_order_path = workspace / "case_order.yaml"
     if not case_order_path.exists():
         print("ERROR: no case_order.yaml in workspace", file=sys.stderr)
         sys.exit(1)
 
     with open(case_order_path) as f:
-        case_order = _yaml.safe_load(f) or []
+        return _yaml.safe_load(f) or []
 
-    # Merge any --input-override KEY=VALUE into each case's input.yaml before
-    # execution, so run-level values (e.g. matrix factor levels) resolve as
-    # {KEY} in a cli runner command or {{ input.KEY }} in arguments.
+
+def _apply_input_overrides(args, workspace, case_order):
+    """Merge any --input-override KEY=VALUE into each case's input.yaml before
+    execution, so run-level values (e.g. matrix factor levels) resolve as
+    {KEY} in a cli runner command or {{ input.KEY }} in arguments."""
     overrides = _parse_input_overrides(getattr(args, "input_override", None))
     if overrides:
         for entry in case_order:
-            cid = entry if isinstance(entry, str) else entry["case_id"]
-            _merge_input_overrides(workspace / "cases" / cid / "input.yaml", overrides)
+            _merge_input_overrides(
+                workspace / "cases" / _case_id(entry) / "input.yaml", overrides)
 
-    # Detect in-repo mode: check if first case has _metadata.yaml with mode: in-repo
-    in_repo_mode = False
-    initial_repo_state = None
-    repo_root = None
+
+def _detect_in_repo_mode(workspace, case_order):
+    """Detect in-repo mode: the first case has _metadata.yaml with
+    ``mode: in-repo``. Snapshots the repo state as the baseline for the
+    final verification.
+
+    Returns ``(in_repo_mode, repo_root, initial_repo_state)``.
+    """
+    import yaml as _yaml
 
     if case_order:
-        first_case_id = case_order[0] if isinstance(case_order[0], str) else case_order[0]["case_id"]
-        first_case_ws = workspace / "cases" / first_case_id
-        metadata_path = first_case_ws / "_metadata.yaml"
-
+        metadata_path = (workspace / "cases" / _case_id(case_order[0])
+                         / "_metadata.yaml")
         if metadata_path.exists():
             with open(metadata_path) as f:
                 meta = _yaml.safe_load(f) or {}
-                if meta.get("mode") == "in-repo":
-                    in_repo_mode = True
-                    repo_root = Path(meta.get("repo_cwd", Path.cwd()))
-                    initial_repo_state = _snapshot_repo_state(repo_root)
-                    print(f"In-repo mode detected | Repo: {repo_root}", file=sys.stderr)
+            if meta.get("mode") == "in-repo":
+                repo_root = Path(meta.get("repo_cwd", Path.cwd()))
+                initial_repo_state = _snapshot_repo_state(repo_root)
+                print(f"In-repo mode detected | Repo: {repo_root}", file=sys.stderr)
+                return True, repo_root, initial_repo_state
+    return False, None, None
 
-    # Multi-step pipelines run in isolated per-case workspaces; in-repo mode
-    # (shared repo cwd) is not supported for them in v1.
-    if in_repo_mode and config.execution.steps:
-        print("ERROR: execution.steps is not supported in in-repo mode "
-              "(steps run in an isolated per-case workspace).", file=sys.stderr)
-        sys.exit(1)
 
+def _effective_parallelism(in_repo_mode, parallelism, num_cases):
+    """How many cases run concurrently: capped at the case count, and 1 for
+    in-repo mode."""
     # Force sequential execution for in-repo mode to prevent cross-case contamination
     # (all agents share the same repo root, so parallel writes would corrupt state)
     if in_repo_mode:
-        effective_parallelism = 1
         if parallelism and parallelism > 1:
             print("WARNING: Forcing parallelism=1 for in-repo mode (shared repo state)", file=sys.stderr)
-    else:
-        effective_parallelism = min(parallelism, len(case_order)) if parallelism and parallelism > 1 else 1
-    parallel_label = f", parallelism={effective_parallelism}" if effective_parallelism > 1 else ""
-    skill_label = (f"/{target}" if target
-                   else ("steps" if config.execution.steps else "prompt"))
-    print(f"Executing: {skill_label} (per-case, {len(case_order)} cases{parallel_label})",
-          file=sys.stderr)
-    print(f"Agent: {runner.name} | Model: {model}", file=sys.stderr)
+        return 1
+    return min(parallelism, num_cases) if parallelism and parallelism > 1 else 1
 
-    # Build hook environment
-    run_id = args.run_id or ""
-    hook_env = build_hook_env(
-        workspace=str(workspace),
-        run_id=run_id,
-        config_path=str(Path(args.config).resolve()),
-        project_root=str(Path.cwd()),
-        model=model,
-        plan=_PROVIDER_PLAN, run_dir=output_dir,
-    )
-    log_dir = output_dir / "hooks"
+
+def _prepare_runner(runner, config, global_hook_outputs):
+    """Run the runner's prepare() once, before any case; exit 1 when it fails.
+
+    A runner that exposes prepare() (fullsend) gets it run once, before
+    any case, after the suite-level hook outputs, with the same binary
+    and the environment the cases start from (execution/runner env plus
+    before_all hook env — before_each env is not part of it, prepare
+    has already run by then) — for every case-mode run, whatever the
+    case count or parallelism. Concurrent cold pulls of the sandbox
+    image are a possible contributor to runner disk exhaustion (#348),
+    and even a sequential or single-case run's first case would
+    otherwise cold-pull the image inside fullsend's sandbox-create
+    window (#352).
+
+    A fatal preparation failure fails the run before a
+    case starts; an old binary and the advisory kinds warn and
+    continue. A multi-step pipeline is prepared too, unless every step
+    declares its own runner: a step without one inherits the top-level
+    runner and needs its image warmed, so only a pipeline whose steps
+    all override it never runs the top-level runner.
+    """
+    prepare = getattr(runner, "prepare", None)
+    steps = config.execution.steps
+    all_steps_override_runner = bool(steps) and all(
+        getattr(step, "runner", None) for step in steps)
+    if not all_steps_override_runner and callable(prepare):
+        try:
+            prepare(extra_env=global_hook_outputs.get("env") or None)
+        except Exception as exc:
+            print(f"ERROR: {runner.name} preparation failed before any "
+                  f"case ran: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+
+class _CaseContext:
+    """Run-level inputs shared by every case of a case-mode run."""
+
+    def __init__(self, *, workspace, output_dir, config, target,
+                 skill_args_template, model, mlflow_experiment, system_prompt,
+                 max_budget, timeout_s, total_cases, in_repo_mode, hook_env,
+                 global_hook_outputs, subagent_model):
+        self.workspace = workspace
+        self.output_dir = output_dir
+        self.config = config
+        self.target = target
+        self.skill_args_template = skill_args_template
+        self.model = model
+        self.mlflow_experiment = mlflow_experiment
+        self.system_prompt = system_prompt
+        self.max_budget = max_budget
+        self.timeout_s = timeout_s
+        self.total_cases = total_cases
+        self.in_repo_mode = in_repo_mode
+        self.hook_env = hook_env
+        self.global_hook_outputs = global_hook_outputs
+        self.subagent_model = subagent_model
+
+
+def _run_case(ctx, case_runner, case_id, index):
+    """Run one case, routed by mode. Returns ``(case_id, result)``."""
+    case_ws = ctx.workspace / "cases" / case_id
+    if ctx.in_repo_mode:
+        # In-repo mode: agent runs in repo, I/O in case_ws
+        # NO hooks (not yet implemented, see docs/in-repo-hooks-future-enhancement.md)
+        return _run_single_case_in_repo(
+            case_runner, ctx.target, case_ws, ctx.output_dir,
+            ctx.skill_args_template, ctx.model, ctx.mlflow_experiment,
+            ctx.config.mlflow.tracking_uri, ctx.system_prompt,
+            ctx.max_budget, ctx.timeout_s, ctx.total_cases, index)
+    # Regular isolated workspace mode with hooks
+    return _run_single_case(
+        case_runner, ctx.target, case_id, case_ws, ctx.output_dir,
+        ctx.skill_args_template, ctx.model, ctx.mlflow_experiment,
+        ctx.config.mlflow.tracking_uri, ctx.system_prompt,
+        ctx.max_budget, ctx.timeout_s, ctx.total_cases, index,
+        config=ctx.config, hook_env=ctx.hook_env,
+        global_hook_outputs=ctx.global_hook_outputs,
+        subagent_model=ctx.subagent_model)
+
+
+def _run_cases_parallel(ctx, case_order, runner_cls, parallelism, effort):
+    """Run the cases on a thread pool, each with its own runner instance.
+    Returns ``{case_id: result}``."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
     case_results = {}
-    wall_clock_start = time.monotonic()
+    futures = {}
+    # Permissions are identical for every case; resolve once.
+    case_permissions = _resolve_permissions(ctx.config)
+    with ThreadPoolExecutor(max_workers=parallelism) as pool:
+        for i, entry in enumerate(case_order, 1):
+            case_id = _case_id(entry)
+            case_runner = _new_runner(
+                runner_cls, ctx.config, f"eval:{case_id}", ctx.subagent_model,
+                ctx.mlflow_experiment, effort, case_permissions)
+            fut = pool.submit(_run_case, ctx, case_runner, case_id, i)
+            futures[fut] = case_id
 
-    try:
-        # Run before_all hooks and collect outputs
-        global_hook_outputs = {}
-        if config.hooks.before_all:
-            print("Running before_all hooks...", file=sys.stderr)
-            run_hooks(config.hooks.before_all, env=hook_env,
-                      cwd=Path.cwd(), log_dir=log_dir,
-                      phase_name="before_all")
-            global_hook_outputs = collect_hook_outputs(
-                workspace,
-                trusted_path=hook_output_path(log_dir, "before_all"))
+        for fut in as_completed(futures):
+            case_id, result = fut.result()
+            case_results[case_id] = result
+    return case_results
 
-        # A runner that exposes prepare() (fullsend) gets it run once, before
-        # any case, after the suite-level hook outputs, with the same binary
-        # and the environment the cases start from (execution/runner env plus
-        # before_all hook env — before_each env is not part of it, prepare
-        # has already run by then) — for every case-mode run, whatever the
-        # case count or parallelism. Concurrent cold pulls of the sandbox
-        # image are a possible contributor to runner disk exhaustion (#348),
-        # and even a sequential or single-case run's first case would
-        # otherwise cold-pull the image inside fullsend's sandbox-create
-        # window (#352).
-        # A fatal preparation failure fails the run before a
-        # case starts; an old binary and the advisory kinds warn and
-        # continue. A multi-step pipeline is prepared too, unless every step
-        # declares its own runner: a step without one inherits the top-level
-        # runner and needs its image warmed, so only a pipeline whose steps
-        # all override it never runs the top-level runner.
-        prepare = getattr(runner, "prepare", None)
-        steps = config.execution.steps
-        all_steps_override_runner = bool(steps) and all(
-            getattr(step, "runner", None) for step in steps)
-        if not all_steps_override_runner and callable(prepare):
+
+def _in_repo_crash_result(output_dir, case_id, exc):
+    """Record an in-repo case that raised as a failed case result."""
+    result = _failed_case_payload(str(exc))
+    case_output = output_dir / "cases" / case_id
+    case_output.mkdir(parents=True, exist_ok=True)
+    # run_result write-site 6: sequential in-repo case exception result
+    return write_run_result(case_output / "run_result.json", result)
+
+
+def _run_cases_sequential(ctx, case_order, runner):
+    """Run the cases one at a time with the shared runner.
+    Returns ``{case_id: result}``."""
+    case_results = {}
+    for i, entry in enumerate(case_order, 1):
+        case_id = _case_id(entry)
+        if ctx.in_repo_mode:
+            # Isolate per-case failures (git errors, etc.) so one bad
+            # case is recorded as failed instead of aborting the run.
             try:
-                prepare(extra_env=global_hook_outputs.get("env") or None)
+                case_id, result = _run_case(ctx, runner, case_id, i)
             except Exception as exc:
-                print(f"ERROR: {runner.name} preparation failed before any "
-                      f"case ran: {exc}", file=sys.stderr)
-                sys.exit(1)
-
-        if effective_parallelism > 1:
-            from concurrent.futures import ThreadPoolExecutor, as_completed
-
-            futures = {}
-            # Permissions are identical for every case; resolve once.
-            case_permissions = _resolve_permissions(config)
-            with ThreadPoolExecutor(max_workers=effective_parallelism) as pool:
-                for i, entry in enumerate(case_order, 1):
-                    case_id = entry if isinstance(entry, str) else entry["case_id"]
-                    case_ws = workspace / "cases" / case_id
-                    case_runner = runner_cls.from_config(
-                        config,
-                        log_prefix=f"eval:{case_id}",
-                        subagent_model=subagent_model,
-                        mlflow_experiment=mlflow_experiment,
-                        mlflow_tracking_uri=config.mlflow.tracking_uri,
-                        effort=effort,
-                        permissions=case_permissions,
-                        **_runner_overrides(),
-                    )
-
-                    # Route to in-repo or regular execution based on mode
-                    if in_repo_mode:
-                        # In-repo mode: agent runs in repo, I/O in case_ws
-                        # NO hooks (not yet implemented, see docs/in-repo-hooks-future-enhancement.md)
-                        fut = pool.submit(
-                            _run_single_case_in_repo, case_runner, target, case_ws,
-                            output_dir, skill_args_template, model, mlflow_experiment,
-                            config.mlflow.tracking_uri, system_prompt, max_budget, timeout_s,
-                            len(case_order), i)
-                    else:
-                        # Regular isolated workspace mode with hooks
-                        fut = pool.submit(
-                            _run_single_case, case_runner, target, case_id,
-                            case_ws, output_dir, skill_args_template, model,
-                            mlflow_experiment, config.mlflow.tracking_uri,
-                            system_prompt, max_budget, timeout_s,
-                            len(case_order), i,
-                            config=config, hook_env=hook_env,
-                            global_hook_outputs=global_hook_outputs,
-                            subagent_model=subagent_model)
-                    futures[fut] = case_id
-
-                for fut in as_completed(futures):
-                    case_id, result = fut.result()
-                    case_results[case_id] = result
+                print(f"    → {case_id}: ERROR ({exc})", file=sys.stderr)
+                result = _in_repo_crash_result(ctx.output_dir, case_id, exc)
         else:
-            for i, entry in enumerate(case_order, 1):
-                case_id = entry if isinstance(entry, str) else entry["case_id"]
-                case_ws = workspace / "cases" / case_id
+            case_id, result = _run_case(ctx, runner, case_id, i)
+        case_results[case_id] = result
+    return case_results
 
-                # Route to in-repo or regular execution based on mode
-                if in_repo_mode:
-                    # In-repo mode: agent runs in repo, I/O in case_ws
-                    # NO hooks (not yet implemented, see docs/in-repo-hooks-future-enhancement.md)
-                    # Isolate per-case failures (git errors, etc.) so one bad
-                    # case is recorded as failed instead of aborting the run.
-                    try:
-                        case_id, result = _run_single_case_in_repo(
-                            runner, target, case_ws, output_dir,
-                            skill_args_template, model, mlflow_experiment,
-                            config.mlflow.tracking_uri, system_prompt,
-                            max_budget, timeout_s, len(case_order), i)
-                    except Exception as exc:
-                        print(f"    → {case_id}: ERROR ({exc})", file=sys.stderr)
-                        result = {
-                            "exit_code": 1,
-                            "duration_s": 0,
-                            "token_usage": None,
-                            "cost_usd": None,
-                            "permission_denials": [],  # crashed pre-result
-                            "num_turns": None,
-                            "per_model_usage": None,
-                            "per_model_turns": None,
-                            "error": str(exc),
-                        }
-                        case_output = output_dir / "cases" / case_id
-                        case_output.mkdir(parents=True, exist_ok=True)
-                        result["message_ids"] = []
-                        result["generation_ids"] = []
-                        # run_result write-site 6: parallel case exception result
-                        result = write_run_result(case_output / "run_result.json", result)
-                else:
-                    # Regular isolated workspace mode with hooks
-                    case_id, result = _run_single_case(
-                        runner, target, case_id, case_ws, output_dir,
-                        skill_args_template, model, mlflow_experiment,
-                        config.mlflow.tracking_uri, system_prompt,
-                        max_budget, timeout_s, len(case_order), i,
-                        config=config, hook_env=hook_env,
-                        global_hook_outputs=global_hook_outputs,
-                        subagent_model=subagent_model)
-                case_results[case_id] = result
-    finally:
-        if config.hooks.after_all:
-            print("Running after_all hooks...", file=sys.stderr)
-            run_hooks_safe(config.hooks.after_all, env=hook_env,
-                           cwd=Path.cwd(), log_dir=log_dir,
-                           phase_name="after_all")
 
-    wall_clock_s = round(time.monotonic() - wall_clock_start, 1)
-
-    # Final repo verification for in-repo mode
+def _verify_in_repo_run(in_repo_mode, repo_root, initial_repo_state):
+    """Final repo verification for in-repo mode. Returns True when the repo
+    was modified during the run."""
     # Use 'is not None' check to handle empty string baseline (clean repo)
-    repo_verification_failed = False
     if in_repo_mode and repo_root and initial_repo_state is not None:
         repo_clean = _verify_repo_unchanged(repo_root, initial_repo_state)
         if not repo_clean:
             print("ERROR: Repository was modified during in-repo execution", file=sys.stderr)
             print("This violates the in-repo mode contract - no repo files should change", file=sys.stderr)
-            repo_verification_failed = True
-        else:
-            print("✓ Repository state verified: no changes detected", file=sys.stderr)
+            return True
+        print("✓ Repository state verified: no changes detected", file=sys.stderr)
+    return False
 
-    # Aggregate metrics across cases. Under a provider plan the per-case
-    # values are reconciled (never the estimate) and a partial sum is not
-    # spend: one unpriced case makes the run total null (null-cost arithmetic).
-    total_duration = sum(r["duration_s"] for r in case_results.values())
+
+def _case_mode_costs(case_results):
+    """The run's ``(total_cost, cases_priced, estimate_total)``.
+
+    Under a provider plan the per-case values are reconciled (never the
+    estimate) and a partial sum is not spend: one unpriced case makes the
+    run total null (null-cost arithmetic). ``cases_priced`` and
+    ``estimate_total`` are None without a plan.
+    """
     estimate_total = None
     if _PROVIDER_PLAN is not None:
         total_cost, cases_priced = aggregate_case_costs(case_results)
@@ -2509,14 +2615,15 @@ def _execute_per_case(args, config, runner, runner_cls,
         estimate_total = round(sum(estimates), 4) if estimates else None
     else:
         total_cost, cases_priced = _sum_reported_costs(case_results), None
-    total_turns = sum(r.get("num_turns") or 0 for r in case_results.values())
-    # Any failing case fails the run. max() would mask a negative runner code
-    # (e.g. a timeout of -1) behind another case's 0.
-    worst_exit = _aggregate_exit_codes(r["exit_code"] for r in case_results.values())
-    # Ensure exit code reflects repo verification failure
-    if repo_verification_failed:
-        worst_exit = max(worst_exit, 1)
+    return total_cost, cases_priced, estimate_total
 
+
+def _sum_case_usage(case_results):
+    """Sum token usage, per-model usage and per-model turns across cases and
+    collect their permission denials.
+
+    Returns ``(agg_tokens, agg_per_model, agg_per_model_turns, agg_denials)``.
+    """
     agg_tokens = {}
     for r in case_results.values():
         tu = r.get("token_usage") or {}
@@ -2543,6 +2650,18 @@ def _execute_per_case(args, config, runner, runner_cls,
 
     agg_denials = [d for r in case_results.values()
                    for d in (r.get("permission_denials") or [])]
+    return agg_tokens, agg_per_model, agg_per_model_turns, agg_denials
+
+
+def _case_mode_run_meta(case_results, *, worst_exit, total_duration,
+                        wall_clock_s, model, runner, config, eval_params,
+                        output_dir):
+    """The run-level ``run_result.json`` payload for a case-mode run:
+    metrics aggregated across cases plus the per-case results."""
+    total_cost, cases_priced, estimate_total = _case_mode_costs(case_results)
+    total_turns = sum(r.get("num_turns") or 0 for r in case_results.values())
+    agg_tokens, agg_per_model, agg_per_model_turns, agg_denials = (
+        _sum_case_usage(case_results))
     run_meta = {
         "exit_code": worst_exit,
         "duration_s": round(total_duration, 1),
@@ -2571,12 +2690,12 @@ def _execute_per_case(args, config, runner, runner_cls,
         run_meta["cases_priced"] = cases_priced
     if estimate_total is not None:
         run_meta["cost_usd_estimate"] = estimate_total
-    # run_result write-site 7: case-mode aggregate
-    run_meta = write_run_result(output_dir / "run_result.json", run_meta)
-    run_meta = _finish_provider_run(run_meta)
-    run_meta, worst_exit = _finalize_strict(output_dir / "run_result.json", run_meta, worst_exit)
-    total_cost = run_meta.get("cost_usd")
+    return run_meta
 
+
+def _print_case_mode_summary(worst_exit, wall_clock_s, total_duration,
+                             total_cost, case_results):
+    """Print the run's EXIT/DURATION/COST/CASES summary lines to stdout."""
     print(f"EXIT: {worst_exit}")
     print(f"DURATION: {wall_clock_s:.0f}s wall-clock, {total_duration:.0f}s total")
     print(f"COST: ${total_cost:.2f} total" if isinstance(total_cost, (int, float))
@@ -2584,6 +2703,99 @@ def _execute_per_case(args, config, runner, runner_cls,
     print(f"CASES: {len(case_results)} "
           f"({sum(1 for r in case_results.values() if r['exit_code'] == 0)} OK, "
           f"{sum(1 for r in case_results.values() if r['exit_code'] != 0)} FAIL)")
+
+
+def _execute_per_case(args, config, runner, runner_cls,
+                      output_dir, max_budget, timeout_s,
+                      model, mlflow_experiment, system_prompt="",
+                      skill_args_template=None, eval_params=None,
+                      parallelism=None, effort=None, subagent_model=None,
+                      target=None):
+    """Execute the skill once per case with case-specific arguments.
+
+    Stages: load the case order and apply --input-override; detect in-repo
+    mode; run before_all and the runner's prepare(); run the cases (thread
+    pool or sequential); run after_all; verify the repo (in-repo mode);
+    write the aggregate run_result.json and exit with the run's exit code.
+    """
+    if skill_args_template is None:
+        skill_args_template = config.execution.arguments
+
+    workspace = Path(args.workspace)
+    case_order = _load_case_order(workspace)
+    _apply_input_overrides(args, workspace, case_order)
+
+    in_repo_mode, repo_root, initial_repo_state = _detect_in_repo_mode(
+        workspace, case_order)
+
+    # Multi-step pipelines run in isolated per-case workspaces; in-repo mode
+    # (shared repo cwd) is not supported for them in v1.
+    if in_repo_mode and config.execution.steps:
+        print("ERROR: execution.steps is not supported in in-repo mode "
+              "(steps run in an isolated per-case workspace).", file=sys.stderr)
+        sys.exit(1)
+
+    effective_parallelism = _effective_parallelism(
+        in_repo_mode, parallelism, len(case_order))
+    parallel_label = f", parallelism={effective_parallelism}" if effective_parallelism > 1 else ""
+    skill_label = (f"/{target}" if target
+                   else ("steps" if config.execution.steps else "prompt"))
+    print(f"Executing: {skill_label} (per-case, {len(case_order)} cases{parallel_label})",
+          file=sys.stderr)
+    print(f"Agent: {runner.name} | Model: {model}", file=sys.stderr)
+
+    hook_env = _build_run_hook_env(args, str(workspace), model,
+                                   _PROVIDER_PLAN, output_dir)
+    log_dir = output_dir / "hooks"
+
+    wall_clock_start = time.monotonic()
+
+    try:
+        global_hook_outputs = _run_before_all(config, hook_env, log_dir,
+                                              workspace)
+        _prepare_runner(runner, config, global_hook_outputs)
+
+        ctx = _CaseContext(
+            workspace=workspace, output_dir=output_dir, config=config,
+            target=target, skill_args_template=skill_args_template,
+            model=model, mlflow_experiment=mlflow_experiment,
+            system_prompt=system_prompt, max_budget=max_budget,
+            timeout_s=timeout_s, total_cases=len(case_order),
+            in_repo_mode=in_repo_mode, hook_env=hook_env,
+            global_hook_outputs=global_hook_outputs,
+            subagent_model=subagent_model)
+        if effective_parallelism > 1:
+            case_results = _run_cases_parallel(
+                ctx, case_order, runner_cls, effective_parallelism, effort)
+        else:
+            case_results = _run_cases_sequential(ctx, case_order, runner)
+    finally:
+        _run_after_all(config, hook_env, log_dir)
+
+    wall_clock_s = round(time.monotonic() - wall_clock_start, 1)
+
+    repo_verification_failed = _verify_in_repo_run(
+        in_repo_mode, repo_root, initial_repo_state)
+
+    total_duration = sum(r["duration_s"] for r in case_results.values())
+    # Any failing case fails the run. max() would mask a negative runner code
+    # (e.g. a timeout of -1) behind another case's 0.
+    worst_exit = _aggregate_exit_codes(r["exit_code"] for r in case_results.values())
+    # Ensure exit code reflects repo verification failure
+    if repo_verification_failed:
+        worst_exit = max(worst_exit, 1)
+
+    run_meta = _case_mode_run_meta(
+        case_results, worst_exit=worst_exit, total_duration=total_duration,
+        wall_clock_s=wall_clock_s, model=model, runner=runner, config=config,
+        eval_params=eval_params, output_dir=output_dir)
+    # run_result write-site 7: case-mode aggregate
+    run_meta = write_run_result(output_dir / "run_result.json", run_meta)
+    run_meta = _finish_provider_run(run_meta)
+    run_meta, worst_exit = _finalize_strict(output_dir / "run_result.json", run_meta, worst_exit)
+
+    _print_case_mode_summary(worst_exit, wall_clock_s, total_duration,
+                             run_meta.get("cost_usd"), case_results)
 
     sys.exit(worst_exit)
 
