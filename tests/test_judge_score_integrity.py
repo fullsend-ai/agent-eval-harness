@@ -71,6 +71,17 @@ def test_no_correction(value, rationale, pattern):
 
 # --- score_cases end to end ----------------------------------------------------
 
+def test_fractional_rationale_total_on_an_integer_scale_is_not_applied():
+    # a decimal-capturing pattern must not slip 8.5 into an integer judge's median
+    corr = []
+    pattern = re.compile(r"TOTAL:\s*([\d.]+)\s*/\s*10")
+    v = sc._reconcile_rationale_score(0, "TOTAL: 8.5/10", pattern, corr, 0, (0, 10, True))
+    assert v == 0 and corr == []
+    # on a float scale the stated value is a valid score and still wins
+    v = sc._reconcile_rationale_score(0.0, "TOTAL: 8.5/10", pattern, corr, 0, (0, 10, False))
+    assert v == 8.5 and corr == [{"sample": 0, "returned": 0.0, "rationale": 8.5}]
+
+
 def test_score_cases_records_the_correction(tmp_path, capsys):
     config = _config(tmp_path, (
         "  - name: quality\n"

@@ -3359,6 +3359,11 @@ def _reconcile_rationale_score(value, rationale, pattern, corrections, sample,
         return value
     if not math.isfinite(stated):
         return value
+    if bounds and bounds[2] and not stated.is_integer():
+        # An integer scale: a fractional stated total ("TOTAL: 8.5/10" under a
+        # decimal-capturing pattern) is not a score this judge can return, and
+        # the structured-verdict path rejects one too. Keep the field's value.
+        return value
     if stated.is_integer() and (isinstance(value, int) or (bounds and bounds[2])):
         stated = int(stated)
     if stated == value:
