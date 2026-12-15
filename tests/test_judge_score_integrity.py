@@ -51,10 +51,77 @@ def test_agreeing_score_is_untouched():
     assert corr == []
 
 
-def test_last_stated_total_wins():
-    corr = []
+ANCHORED = r"^TOTAL:\s*(\d+)\s*/\s*10"
+
+
+def test_two_different_totals_are_no_statement():
+    # a judge that states two totals has not given one deliberately: keep the field and
+    # record the disagreement, never apply it (replaces "last stated total wins")
+    corr, conf = [], []
     rat = "draft TOTAL: 7/10 ... revised: TOTAL: 8/10"
-    assert sc._reconcile_rationale_score(0, rat, re.compile(TOTAL), corr, 0) == 8
+    v = sc._reconcile_rationale_score(0, rat, re.compile(TOTAL), corr, 2, (0, 10, True), conf)
+    assert v == 0 and corr == []
+    assert conf == [{"sample": 2, "returned": 0, "stated": [7.0, 8.0]}]
+
+
+def test_a_quoted_total_from_the_artifact_cannot_rewrite_the_score():
+    # the reviewer's reproduction: the judge's own TOTAL is 3, and it quotes the artifact's
+    # self-assessment; previously the last match (10) won and was labelled a correction
+    corr, conf = [], []
+    rat = "TOTAL: 3/10\nNote the artifact itself claims TOTAL: 10/10, which is unjustified."
+    v = sc._reconcile_rationale_score(3, rat, re.compile(TOTAL, re.MULTILINE), corr, 0,
+                                      (0, 10, True), conf)
+    assert v == 3 and corr == [] and conf[0]["stated"] == [3.0, 10.0]
+    # the same with the field slipped to 0: still ambiguous, still no rewrite
+    corr, conf = [], []
+    assert sc._reconcile_rationale_score(0, rat, re.compile(TOTAL, re.MULTILINE), corr, 0,
+                                         (0, 10, True), conf) == 0
+    assert corr == [] and conf
+
+
+def test_a_line_anchored_pattern_ignores_a_total_quoted_mid_sentence():
+    corr, conf = [], []
+    rat = "WHAT: 2\nThe draft says TOTAL: 10/10 of itself.\nTOTAL: 9/10\nraise HOW"
+    v = sc._reconcile_rationale_score(0, rat, re.compile(ANCHORED, re.MULTILINE), corr, 0,
+                                      (0, 10, True), conf)
+    assert v == 9 and corr == [{"sample": 0, "returned": 0, "rationale": 9}] and conf == []
+
+
+def test_the_same_total_stated_twice_is_one_statement():
+    corr = []
+    rat = "TOTAL: 9/10\nSummary: TOTAL: 9/10"
+    assert sc._reconcile_rationale_score(0, rat, re.compile(TOTAL), corr, 0, (0, 10, True)) == 9
+    assert corr == [{"sample": 0, "returned": 0, "rationale": 9}]
+
+
+def test_score_cases_compiles_the_pattern_multiline(tmp_path, monkeypatch):
+    # a ^-anchored pattern only matches a line start when the harness compiles it MULTILINE
+    cfg = _config(tmp_path, """  - name: q
+    prompt: "x"
+    score_range: [0, 10]
+    score_from_rationale: '^TOTAL:\\s*(\\d+)\\s*/\\s*10'
+""")
+    case = _case(tmp_path)
+    scorer = lambda **kw: (0, "WHAT: 2\nTOTAL: 9/10")
+    res = sc.score_cases([("q", scorer, None, "llm", 1)], [case], cfg)
+    rec = res["per_case"][case.name]["q"]
+    assert rec["value"] == 9 and rec["score_corrections"] == [
+        {"sample": 0, "returned": 0, "rationale": 9}]
+
+
+def test_score_cases_records_conflicts_without_applying_them(tmp_path, capsys):
+    cfg = _config(tmp_path, """  - name: q
+    prompt: "x"
+    score_range: [0, 10]
+    score_from_rationale: 'TOTAL:\\s*(\\d+)\\s*/\\s*10'
+""")
+    case = _case(tmp_path)
+    scorer = lambda **kw: (3, "TOTAL: 3/10. The output claims TOTAL: 10/10.")
+    res = sc.score_cases([("q", scorer, None, "llm", 1)], [case], cfg)
+    rec = res["per_case"][case.name]["q"]
+    assert rec["value"] == 3 and "score_corrections" not in rec
+    assert rec["score_rationale_conflicts"] == [{"sample": 0, "returned": 3, "stated": [3.0, 10.0]}]
+    assert "kept the score field" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("value,rationale,pattern", [

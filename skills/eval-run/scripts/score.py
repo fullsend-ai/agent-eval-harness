@@ -3336,29 +3336,43 @@ def _normalize_result(result):
 
 
 def _reconcile_rationale_score(value, rationale, pattern, corrections, sample,
-                               bounds=None):
+                               bounds=None, conflicts=None):
     """The judge's value, cross-checked against the score its rationale states.
 
     `pattern` is the judge's compiled `score_from_rationale` regex (None = no
-    check). When the rationale states a score (the last match) and the
+    check; compiled with re.MULTILINE, so `^` anchors at each line). When the
+    rationale states ONE score (every match yields the same value) and the
     numeric `value` differs, the rationale's score wins and a
     `{sample, returned, rationale}` record is appended to `corrections`. A
     judge whose prompt defines the score as a line of its rationale (a rubric
     TOTAL) has given that line deliberately; a disagreeing `score` field is a
     transcription slip, observed as `"score": 0` after a 9/10 rubric.
+
+    The rationale is model free text and can quote the artifact under judgement
+    ("the artifact claims TOTAL: 10/10"), so a rationale whose matches state
+    DIFFERENT values is no statement: the field is kept, and a
+    `{sample, returned, stated}` record goes to `conflicts` (when given)
+    instead. A match that does not parse as a finite number is ignored.
     """
     if (pattern is None or isinstance(value, bool)
             or not isinstance(value, (int, float)) or not rationale):
         return value
-    found = pattern.findall(rationale)
-    if not found:
+    values = []
+    for m in pattern.findall(rationale):
+        try:
+            v = float(m)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(v):
+            values.append(v)
+    if not values:
         return value
-    try:
-        stated = float(found[-1])
-    except (TypeError, ValueError):
+    if len(set(values)) > 1:
+        if conflicts is not None:
+            conflicts.append({"sample": sample, "returned": value,
+                              "stated": sorted(set(values))})
         return value
-    if not math.isfinite(stated):
-        return value
+    stated = values[0]
     if bounds and bounds[2] and not stated.is_integer():
         # An integer scale: a fractional stated total ("TOTAL: 8.5/10" under a
         # decimal-capturing pattern) is not a score this judge can return, and
@@ -3791,7 +3805,7 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
     # not be failed against the [1, 5] default).
     judge_bounds = {jc.name: _numeric_bounds(jc)
                     for jc in config.judges if jc.score_range}
-    judge_score_patterns = {jc.name: re.compile(jc.score_from_rationale)
+    judge_score_patterns = {jc.name: re.compile(jc.score_from_rationale, re.MULTILINE)
                             for jc in config.judges
                             if getattr(jc, "score_from_rationale", "")}
     load_files = _judges_read_files(judges)
@@ -3875,6 +3889,7 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
             bounds = judge_bounds.get(name)
             score_pattern = judge_score_patterns.get(name)
             corrections = []
+            conflicts = []
             modes = []
             transports = []
             usages = []
@@ -3916,7 +3931,7 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
                         try:
                             v, rat = _run_scorer()
                             v = _reconcile_rationale_score(
-                                v, rat, score_pattern, corrections, i, bounds)
+                                v, rat, score_pattern, corrections, i, bounds, conflicts)
                             v = _enforce_bounds(v, bounds, name)
                             runs.append({"value": v, "rationale": rat})
                         except Exception as e:
@@ -3926,7 +3941,7 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
                 else:
                     v, rat = _run_scorer()
                     v = _reconcile_rationale_score(
-                        v, rat, score_pattern, corrections, 0, bounds)
+                        v, rat, score_pattern, corrections, 0, bounds, conflicts)
                     v = _enforce_bounds(v, bounds, name)
                     case_results[name] = {"value": v, "rationale": rat,
                                           "judge_type": judge_type}
@@ -3939,6 +3954,11 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
                 print(f"  WARNING: {case_id}: judge '{name}' score field disagreed with "
                       f"its rationale in {len(corrections)} sample(s); used the "
                       f"rationale's value: {corrections}", file=sys.stderr, flush=True)
+            if conflicts and isinstance(case_results.get(name), dict):
+                case_results[name]["score_rationale_conflicts"] = conflicts
+                print(f"  WARNING: {case_id}: judge '{name}' rationale stated different scores "
+                      f"in {len(conflicts)} sample(s); kept the score field (not a correction): "
+                      f"{conflicts}", file=sys.stderr, flush=True)
             if modes and isinstance(case_results.get(name), dict):
                 case_results[name]["tool_choice_mode"] = modes[-1]
             if transports and isinstance(case_results.get(name), dict):

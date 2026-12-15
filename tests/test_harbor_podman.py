@@ -204,6 +204,41 @@ def test_exec_passes_scoped_environment_to_podman_process():
     assert ["-e", "CARRIER", "-e", "VISIBLE"] == args[3:7]
 
 
+def test_podman_forwards_the_judge_extra_body(tmp_path, monkeypatch):
+    """In-container judges (``--runner harbor``: reward.py -> score_cases) call the
+    same gateway as the host, so AGENT_EVAL_JUDGE_EXTRA_BODY (e.g. a LiteLLM cache
+    bypass) must reach them, or ``samples: N`` is answered from one cached reply.
+    Forwarded by name like every other variable, its value never on the command line."""
+    env = _startable_environment(tmp_path, [])
+    calls = []
+
+    async def fake_podman(args, timeout_sec=None, input_bytes=None, environment=None):
+        calls.append((args, environment))
+        return SimpleNamespace(return_code=0, stderr="")
+
+    async def fake_upload():
+        return None
+
+    env._podman = fake_podman
+    env._upload_environment_dir_after_start = fake_upload
+    body = '{"cache": {"no-cache": true}}'
+    monkeypatch.setenv("AGENT_EVAL_JUDGE_EXTRA_BODY", body)
+    asyncio.run(PodmanEnvironment.start(env, force_build=False))
+    run_args, child_env = calls[-1]
+    forwarded = {run_args[i + 1] for i, a in enumerate(run_args) if a == "-e"}
+    assert "AGENT_EVAL_JUDGE_EXTRA_BODY" in forwarded
+    assert child_env["AGENT_EVAL_JUDGE_EXTRA_BODY"] == body
+    assert body not in " ".join(run_args)
+    # unset on the host: nothing is forwarded (a fresh environment, nothing carried over)
+    monkeypatch.delenv("AGENT_EVAL_JUDGE_EXTRA_BODY")
+    fresh = _startable_environment(tmp_path / "fresh", [])
+    fresh._podman = fake_podman
+    fresh._upload_environment_dir_after_start = fake_upload
+    asyncio.run(PodmanEnvironment.start(fresh, force_build=False))
+    run_args, _ = calls[-1]
+    assert "AGENT_EVAL_JUDGE_EXTRA_BODY" not in run_args
+
+
 def test_podman_forward_excludes_under_plan(tmp_path, monkeypatch):
     """With the plan's exclusion list set by harbor/run.py, no host Vertex
     setting or Anthropic credential is forwarded and the GCP credential mount

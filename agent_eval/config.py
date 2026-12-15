@@ -2044,11 +2044,13 @@ class JudgeConfig:
     # claim about the judge's prompt, owned by whoever wrote the eval config.
     feedback_rationale: bool = False
     # Rubric cross-check for a numeric LLM judge: a regex with one capture group
-    # that finds the score the judge's own rationale states, e.g.
-    # 'TOTAL:\s*(\d+)\s*/\s*10' for a rubric whose prompt defines the score as
-    # the TOTAL line. When the rationale states a score (last match) and the
-    # verdict's `score` field disagrees, the sample takes the rationale's value
-    # and the result records it under `score_corrections`. Observed: Sonnet 5.5
+    # that finds the score the judge's own rationale states, compiled with
+    # re.MULTILINE so it can be line-anchored, e.g. '^TOTAL:\s*(\d+)\s*/\s*10' for
+    # a rubric whose prompt defines the score as the TOTAL line. When every match
+    # states the same score and the verdict's `score` field disagrees, the sample
+    # takes the rationale's value and the result records it under
+    # `score_corrections`; matches stating different scores are no statement (the
+    # field is kept, recorded under `score_rationale_conflicts`). Observed: Sonnet 5.5
     # under structured output now and then writes a full 9/10 rubric and then
     # `"score": 0`. Empty = no cross-check.
     score_from_rationale: str = ""
