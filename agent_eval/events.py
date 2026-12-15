@@ -987,7 +987,8 @@ def extract_tool_trace(events, include_subagents=True):
     Args:
         events: List of event dicts from parse_stream_events().
         include_subagents: If True (default), include tool calls from
-            subagent events.
+            subagent events (those with ``parent_tool_use_id`` or
+            ``agent_id``), prefixed with ``[subagent]``.
 
     Returns:
         Formatted string with one line per tool call.
@@ -1001,10 +1002,14 @@ def extract_tool_trace(events, include_subagents=True):
     for event in events:
         if event.get("type") != "assistant":
             continue
-        if not include_subagents and event.get("parent_tool_use_id"):
+
+        # Sidechain transcript events merged by merge_subagent_transcripts
+        # carry agent_id but no parent_tool_use_id, so check both keys.
+        is_subagent = bool(event.get("parent_tool_use_id")
+                           or event.get("agent_id"))
+        if not include_subagents and is_subagent:
             continue
 
-        is_subagent = bool(event.get("parent_tool_use_id"))
         prefix = "  [subagent] " if is_subagent else ""
 
         for tool in event.get("tools", []):
