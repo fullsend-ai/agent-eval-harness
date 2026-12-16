@@ -6,6 +6,7 @@ response caching answered all `samples: 3` requests from one cached reply, so
 the median could not outvote the slip.
 """
 
+import argparse
 import re
 import sys
 from pathlib import Path
@@ -242,3 +243,50 @@ def test_anthropic_structured_judge_sends_the_extra_body(monkeypatch):
                                          verdict="json_schema")
     assert value == 9
     assert sent and all(k.get("extra_body") == {"cache": {"no-cache": True}} for k in sent)
+
+
+# A malformed value is refused once, before any judge runs — not as one judge
+# error per case x sample (issue #369).
+
+@pytest.mark.parametrize("raw", ["not json", "[1, 2]"])
+def test_bad_extra_body_aborts_score_cases_before_any_judge(tmp_path, monkeypatch, raw):
+    monkeypatch.setenv("AGENT_EVAL_JUDGE_EXTRA_BODY", raw)
+    cfg = _config(tmp_path, '  - name: q\n    prompt: "x"\n    feedback_type: bool\n')
+    case = _case(tmp_path)
+    calls = []
+    scorer = lambda **kw: calls.append(kw) or (True, "ok")
+    with pytest.raises(RuntimeError, match="AGENT_EVAL_JUDGE_EXTRA_BODY"):
+        sc.score_cases([("q", scorer, None, "llm", 3)], [case], cfg)
+    assert calls == []
+
+
+@pytest.mark.parametrize("raw", ["", '{"cache": {"no-cache": true}}'])
+def test_unset_or_valid_extra_body_lets_score_cases_run(tmp_path, monkeypatch, raw):
+    monkeypatch.setenv("AGENT_EVAL_JUDGE_EXTRA_BODY", raw)
+    cfg = _config(tmp_path, '  - name: q\n    prompt: "x"\n    feedback_type: bool\n')
+    case = _case(tmp_path)
+    calls = []
+    scorer = lambda **kw: calls.append(kw) or (True, "ok")
+    res = sc.score_cases([("q", scorer, None, "llm", 1)], [case], cfg)
+    assert len(calls) == 1 and res["per_case"][case.name]["q"]["value"] is True
+
+
+@pytest.mark.parametrize("raw", ["not json", "[1, 2]"])
+def test_bad_extra_body_aborts_score_judges_cli(tmp_path, monkeypatch, capsys, raw):
+    monkeypatch.setenv("AGENT_EVAL_JUDGE_EXTRA_BODY", raw)
+    config = tmp_path / "eval.yaml"
+    config.write_text('name: t\nexecution: {mode: case}\njudges:\n  - name: q\n    prompt: "x"\n'
+                      '    feedback_type: bool\n')
+    run_dir = tmp_path / "runs" / "r1"
+    (run_dir / "cases" / "case-1").mkdir(parents=True)
+
+    def _no_judges(*a, **kw):
+        raise AssertionError("judges loaded despite a malformed extra body")
+
+    monkeypatch.setattr(sc, "load_judges", _no_judges)
+    args = argparse.Namespace(config=str(config), run_dir=str(run_dir), run_id=None,
+                              samples=None, no_llm_judges=False, workspace=None, model=None)
+    with pytest.raises(SystemExit) as exc:
+        sc.cmd_judges(args)
+    assert exc.value.code == 1
+    assert "ERROR: AGENT_EVAL_JUDGE_EXTRA_BODY" in capsys.readouterr().err
