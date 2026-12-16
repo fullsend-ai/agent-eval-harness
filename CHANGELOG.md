@@ -1,3 +1,10 @@
+## [1.72.1](https://github.com/fullsend-ai/agent-eval-harness/compare/v1.72.0...v1.72.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **events:** treat agent_id-only events as subagent in trace, text and read extraction ([#364](https://github.com/fullsend-ai/agent-eval-harness/issues/364)) ([65359b4](https://github.com/fullsend-ai/agent-eval-harness/commit/65359b49459dc9190e89a94ec2f5e81af95be25d)), closes [#363](https://github.com/fullsend-ai/agent-eval-harness/issues/363)
+
 # [1.72.0](https://github.com/fullsend-ai/agent-eval-harness/compare/v1.71.0...v1.72.0) (2026-12-09)
 
 
