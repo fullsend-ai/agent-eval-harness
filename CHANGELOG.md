@@ -1,3 +1,10 @@
+# [1.73.0](https://github.com/fullsend-ai/agent-eval-harness/compare/v1.72.1...v1.73.0) (2026-12-16)
+
+
+### Features
+
+* **score:** rubric score cross-check and judge request extra body ([#357](https://github.com/fullsend-ai/agent-eval-harness/issues/357)) ([3b08fcb](https://github.com/fullsend-ai/agent-eval-harness/commit/3b08fcbe5a3a371f816441125068f5aa7b01e252))
+
 ## [1.72.1](https://github.com/fullsend-ai/agent-eval-harness/compare/v1.72.0...v1.72.1) (2026-12-16)
 
 
