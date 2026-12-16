@@ -198,8 +198,36 @@ def test_invalid_option_is_rejected_at_load(tmp_path, extra, msg):
         _config(tmp_path, f"  - name: q\n    prompt: p\n    {extra}\n")
 
 
-def test_option_is_parsed(tmp_path):
-    config = _config(tmp_path, f"  - name: q\n    prompt: p\n    score_from_rationale: '{TOTAL}'\n")
+@pytest.mark.parametrize("value", ["0", "false", "[]", "1", "{}"])
+def test_non_string_option_is_rejected_not_ignored(tmp_path, value):
+    # a falsy non-string used to vanish in an `or ""` coercion
+    with pytest.raises(ValueError, match="must be a regex string"):
+        _config(tmp_path, f"  - name: q\n    prompt: p\n    score_from_rationale: {value}\n")
+
+
+@pytest.mark.parametrize("judge", [
+    "name: q\n    builtin: output_completeness",   # builtin LLM: always pass/fail
+    "name: q\n    builtin: cost_budget",           # builtin python
+    "name: pairwise\n    prompt: p",               # A/B/tie verdict, never numeric
+])
+def test_option_is_rejected_where_it_would_be_inert(tmp_path, judge):
+    with pytest.raises(ValueError, match="does not apply to"):
+        _config(tmp_path, f"  - {judge}\n    score_from_rationale: '{TOTAL}'\n")
+
+
+@pytest.mark.parametrize("value", ["''", ""])
+def test_empty_option_means_no_cross_check(tmp_path, value):
+    config = _config(tmp_path, f"  - name: q\n    prompt: p\n    score_from_rationale: {value}\n")
+    assert config.judges[0].score_from_rationale == ""
+
+
+@pytest.mark.parametrize("judge", [
+    "prompt: p\n    score_range: [0, 10]",
+    "check: \"return (0, 'TOTAL: 9/10')\"\n    score_range: [0, 10]",
+    "module: m\n    function: f",
+])
+def test_option_is_parsed(tmp_path, judge):
+    config = _config(tmp_path, f"  - name: q\n    {judge}\n    score_from_rationale: '{TOTAL}'\n")
     assert config.judges[0].score_from_rationale == TOTAL
 
 

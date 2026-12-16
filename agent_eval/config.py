@@ -2058,14 +2058,27 @@ class JudgeConfig:
 
 def _check_score_from_rationale(j: dict) -> str:
     """Validate a judge's `score_from_rationale` regex (see JudgeConfig)."""
-    pattern = j.get("score_from_rationale") or ""
-    if not pattern:
+    pattern = j.get("score_from_rationale")
+    # Unset (absent, a bare `score_from_rationale:`, or "") = no cross-check.
+    # Any other non-string — `0`, `false`, `[]` — is a mistake, not "off": an
+    # `or ""` coercion used to drop it silently.
+    if pattern is None or pattern == "":
         return ""
     ctx = f"Judge '{j.get('name', '')}': 'score_from_rationale'"
     if not isinstance(pattern, str):
         raise ValueError(f"{ctx} must be a regex string")
     if j.get("feedback_type") == "bool":
         raise ValueError(f"{ctx} applies to numeric judges only, not feedback_type: bool")
+    # Where the cross-check would be accepted but inert, reject it (as for
+    # `examples`): builtin LLM judges are always pass/fail, and a builtin's
+    # rationale format is not the author's to match; the reserved pairwise
+    # judge returns an A/B/tie verdict, never a numeric score.
+    if j.get("builtin"):
+        raise ValueError(f"{ctx} does not apply to builtin judges")
+    if j.get("name") == "pairwise":
+        raise ValueError(
+            f"{ctx} does not apply to the pairwise comparison judge — its "
+            "verdict is A/B/tie, not a numeric score")
     try:
         groups = re.compile(pattern).groups
     except re.error as exc:
