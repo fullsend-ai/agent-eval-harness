@@ -3782,7 +3782,12 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
     `samples_override` (from CLI `--samples`) wins when set. Only stochastic
     (LLM) judges are sampled; deterministic judges always run once.
     Cases are judged concurrently up to `_judge_parallelism` workers.
+
+    Raises RuntimeError before any judge runs if AGENT_EVAL_JUDGE_EXTRA_BODY
+    is malformed — otherwise every judge request would fail on it, one judge
+    error per case x sample.
     """
+    _judge_extra_body()
     if not case_dirs:
         return {"per_case": {}, "unmeasured": {},
                 "aggregated": {n: {"values": [], "mean": None, "pass_rate": None} for n, *_ in judges}}
@@ -6393,6 +6398,13 @@ def cmd_judges(args):
     runs_dir, args.run_id = _run_location(args, config)
     case_dirs = _get_case_dirs(args.run_id, runs_dir)
     project_root = Path.cwd()
+    # Refuse a malformed AGENT_EVAL_JUDGE_EXTRA_BODY before the before_scoring
+    # hooks run, not as one judge error per case x sample.
+    try:
+        _judge_extra_body()
+    except RuntimeError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(1)
 
     samples_override = getattr(args, "samples", None)
 
