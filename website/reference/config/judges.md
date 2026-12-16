@@ -606,10 +606,11 @@ Samples are only independent if every request reaches the model. A gateway
 with response caching (LiteLLM's cache, for instance) answers repeated
 identical requests from the cache, so all N samples are one reply and the
 reduction cannot outvote a bad verdict. `stability.stable` then reads `true`
-for a single draw. Turn the cache off for judge calls, e.g.
+for a single draw. Make judge calls bypass cache reads, e.g.
 `AGENT_EVAL_JUDGE_EXTRA_BODY='{"cache": {"no-cache": true}}'` for LiteLLM (see
-[environment variables](../environment-variables.md)). Under `--runner harbor` the
-judges run in-container: Podman forwards the variable from the host, while on
+[environment variables](../environment-variables.md)). `no-cache` only skips
+reading the cache; `no-store` is the separate switch that stops writes. Under
+`--runner harbor` the judges run in-container: Podman forwards the variable from the host, while on
 Kubernetes / OpenShift it must be set in the credentials Secret.
 
 ## Few-shot examples from human reviews (`examples`)

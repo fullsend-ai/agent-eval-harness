@@ -1618,9 +1618,11 @@ def _judge_user_message(prompt, images=None):
 # per-request switch the SDKs have no parameter for. The motivating case: a
 # LiteLLM proxy with response caching on answers identical requests from its
 # cache, so `samples: N` gets one reply N times and the median cannot outvote a
-# bad verdict. `{"cache": {"no-cache": true}}` turns LiteLLM's cache off for the
-# request. Merged under any `extra_body` the call already carries; its own
-# keys win.
+# bad verdict. `{"cache": {"no-cache": true}}` makes LiteLLM skip cache reads
+# for the request (`no-store` is the separate switch that stops writes).
+# Merged under any `extra_body` the call already carries; its own keys win, but
+# only within `extra_body`. Both SDKs apply `extra_body` after the regular
+# request fields, so a top-level key here (e.g. `model`) overrides the call's.
 def _judge_extra_body():
     raw = os.environ.get("AGENT_EVAL_JUDGE_EXTRA_BODY", "").strip()
     if not raw:
