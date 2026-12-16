@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "skills" / "eval-run" / "s
 
 from agent_eval.events import (
     parse_stream_events, merge_subagent_transcripts, extract_conversation_text,
-    extract_read_calls, _codex_command_read_paths,
+    extract_read_calls, extract_tool_trace, _codex_command_read_paths,
 )
 from conftest import (
     make_assistant, make_result, make_system_init, make_user,
@@ -433,6 +433,105 @@ class TestSubagentEvents:
         root_only = [e for e in parsed if not e.get("parent_tool_use_id")]
         assert len(root_only) == 1
         assert root_only[0]["text"] == "root"
+
+
+class TestToolTraceSubagentAttribution:
+    """extract_tool_trace marks subagent calls via parent_tool_use_id or agent_id."""
+
+    def _events(self):
+        return [
+            {"type": "assistant", "text": "", "timestamp": "t1",
+             "tools": [{"name": "Read", "input": {"file_path": "root.md"}}]},
+            # Sidechain transcript event: agent_id only, no parent_tool_use_id
+            {"type": "assistant", "text": "", "timestamp": "t2",
+             "agent_id": "agent-abc",
+             "tools": [{"name": "Bash", "input": {"command": "ls"}}]},
+            {"type": "assistant", "text": "", "timestamp": "t3",
+             "parent_tool_use_id": "tu_agent",
+             "tools": [{"name": "Grep", "input": {"pattern": "foo"}}]},
+        ]
+
+    def test_agent_id_only_events_marked_subagent(self):
+        trace = extract_tool_trace(self._events())
+        assert trace.splitlines() == [
+            "1. Read: root.md",
+            "  [subagent] 2. Bash: ls",
+            "  [subagent] 3. Grep: foo",
+        ]
+
+    def test_include_subagents_false_drops_agent_id_events(self):
+        trace = extract_tool_trace(self._events(), include_subagents=False)
+        assert trace.splitlines() == ["1. Read: root.md"]
+
+    def test_merged_transcript_calls_marked_subagent(self, tmp_path):
+        events = [
+            make_assistant("msg_001", tools=[
+                ("Agent", "tu_agent", {"description": "do wave"})]),
+        ]
+        parsed = parse_stream_events(_to_stdout(events))
+
+        subdir = tmp_path / "subagents"
+        subdir.mkdir()
+        transcript = [
+            {"message": {"id": "msg_sub_001", "role": "assistant",
+                         "content": [{"type": "tool_use", "id": "tu_w",
+                                      "name": "Write",
+                                      "input": {"file_path": "out.md"}}]},
+             "timestamp": "2099-01-01T00:00:00.000Z"},
+        ]
+        (subdir / "agent-sub1.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in transcript))
+
+        merged = merge_subagent_transcripts(parsed, str(subdir))
+        assert extract_tool_trace(merged).splitlines() == [
+            '1. Agent: "do wave"',
+            "  [subagent] 2. Write: out.md",
+        ]
+
+
+class TestSubagentFilterAfterMerge:
+    """Root-only filters in text/read extraction drop merged agent_id-only events."""
+
+    def _merged(self, tmp_path):
+        events = [
+            make_assistant("msg_001", text="root text", tools=[
+                ("Read", "tu_root", {"file_path": "root.md"}),
+                ("Agent", "tu_agent", {"description": "do wave"})]),
+        ]
+        parsed = parse_stream_events(_to_stdout(events))
+
+        subdir = tmp_path / "subagents"
+        subdir.mkdir()
+        transcript = [
+            {"message": {"id": "msg_sub_001", "role": "assistant",
+                         "content": [
+                             {"type": "text", "text": "sub text"},
+                             {"type": "tool_use", "id": "tu_sub",
+                              "name": "Read",
+                              "input": {"file_path": "sub.md"}}]},
+             "timestamp": "2099-01-01T00:00:00.000Z"},
+        ]
+        (subdir / "agent-sub1.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in transcript))
+        merged = merge_subagent_transcripts(parsed, str(subdir))
+        # Precondition: the merged event is agent_id-only.
+        sub = [e for e in merged if e.get("agent_id")]
+        assert sub and not any(e.get("parent_tool_use_id") for e in sub)
+        return merged
+
+    def test_conversation_text_excludes_merged_subagent(self, tmp_path):
+        text = extract_conversation_text(self._merged(tmp_path))
+        assert "root text" in text
+        assert "sub text" not in text
+
+    def test_read_calls_exclude_merged_subagent_when_disabled(self, tmp_path):
+        merged = self._merged(tmp_path)
+        root_only = extract_read_calls(merged, include_subagents=False)
+        assert [r["file_path"] for r in root_only] == ["root.md"]
+
+    def test_read_calls_include_merged_subagent_by_default(self, tmp_path):
+        reads = extract_read_calls(self._merged(tmp_path))
+        assert sorted(r["file_path"] for r in reads) == ["root.md", "sub.md"]
 
 
 # ---------------------------------------------------------------------------

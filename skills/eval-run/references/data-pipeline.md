@@ -316,19 +316,22 @@ When `runner.type: claude-code`, `outputs["stdout"]` contains the **raw JSONL ev
 **For check judges**: use `outputs["events"]` to access structured events. Filter by type and iterate:
 
 ```python
+# Merged subagent transcripts carry agent_id (no parent_tool_use_id), so test both keys
+is_subagent = lambda e: bool(e.get("parent_tool_use_id") or e.get("agent_id"))
+
 # Get all root-level assistant text
 texts = [e["text"] for e in outputs.get("events", [])
-         if e["type"] == "assistant" and not e.get("parent_tool_use_id") and e.get("text")]
+         if e["type"] == "assistant" and not is_subagent(e) and e.get("text")]
 
 # Get tool call sequence
 tools = []
 for e in outputs.get("events", []):
-    if e["type"] == "assistant" and not e.get("parent_tool_use_id"):
+    if e["type"] == "assistant" and not is_subagent(e):
         tools.extend(t["name"] for t in e.get("tools", []))
 
 # Separate root from subagent events
-root_events = [e for e in outputs.get("events", []) if not e.get("parent_tool_use_id")]
-sub_events = [e for e in outputs.get("events", []) if e.get("parent_tool_use_id")]
+root_events = [e for e in outputs.get("events", []) if not is_subagent(e)]
+sub_events = [e for e in outputs.get("events", []) if is_subagent(e)]
 ```
 
 **For LLM judges**: use `{{ conversation }}` to render root-level assistant text (excludes subagent text and tool calls). Use `{{ tool_trace }}` to show which tools the agent called (Read, Bash, Agent, etc.) — essential for judges evaluating agent behavior like documentation navigation. Use `{{ outputs }}` for file artifacts and modified files. If the skill edits files in-place, the rewritten content appears in `{{ outputs }}` via the `_modified/` collection.
