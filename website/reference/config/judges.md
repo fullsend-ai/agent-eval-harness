@@ -83,6 +83,7 @@ flowchart TD
 | `feedback_type` | string | LLM, agent (validated on every judge) | `bool` selects a `passed` verdict; anything else — **including omitting it** — selects a numeric `score` on `score_range`. **Never inferred** from the rubric text. `int`/`float` force integer/continuous scoring; when omitted, integer-ness follows the bounds: whole bounds score as an integer, fractional bounds (e.g. `[0, 2.5]`) as a number. `bool` + `score_range`, and `int` + fractional bounds, are rejected at load on any judge type. |
 | `model` | string | LLM, agent | Per-judge model override (highest precedence). |
 | `samples` | int | LLM, agent | Run N times per case and reduce (median/majority). Default `1`. |
+| `score_from_rationale` | regex | LLM (numeric) | Rubric cross-check: a regex with one capture group that finds the score the rationale states, compiled with `re.MULTILINE`. Prefer a line-anchored pattern for the judge's own output format, e.g. `'^TOTAL:\s*(\d+)\s*/\s*10'`. When **every** match states the same score and the verdict's `score` field disagrees, the sample takes the rationale's value and the result records `score_corrections`. Matches stating different scores are no statement: the `score` field is kept and the result records `score_rationale_conflicts`. On an integer scale a fractional stated total is not applied. Use it when the prompt defines the score as a line of the rationale. **The rationale is model free text and can quote the artifact under judgement** (an agent's own "TOTAL: 10/10" self-assessment): keep the pattern specific to the judge's output format, so a quoted total does not match. |
 | `examples` | mapping | LLM, agent | Few-shot exemplars harvested from prior runs' human review labels and injected into the prompt; see [Few-shot examples from human reviews](#few-shot-examples-from-human-reviews-examples). Rejected at load on `check`/`builtin`/`code` judges and on the reserved `pairwise` judge. |
 | `verdict` | string | LLM (SDK-backed) | Verdict transport for this judge — `auto`, `json_schema` or `tool` — overriding `models.judge_verdict`; see [Verdict transport](#verdict-transport). Rejected at load for any other value. |
 | `score_range` | `[min, max]` | all numeric judges | The judge's scale. **Declared:** stated in the LLM judge's system prompt and `submit_score` schema (and in the agent judge's `score.json` contract), colors per-case report cells, normalizes the judge in every [reward](reward.md#precedence) composition that normalizes it — a `reward.score_range` only covers judges that declare none, and a judge the reward clamps as-is (`reward.raw`, or a single `reward.judge` without `normalize`) consults no range — and is **enforced for every judge type** — including `check`, `module`/`function` and Python `builtin` judges: an off-scale (or non-finite) value becomes an error sample, not a clamped one (see [Validation](#validation-at-load-time)). **Omitted:** LLM/agent judges are told `[1, 5]` but nothing is checked, and the cell renders neutral (uncolored). Bounds may be negative (`[-1, 1]`) or fractional (`[0, 2.5]`); fractional bounds also select a non-rounded `number` verdict. |
@@ -600,6 +601,16 @@ judges. The report records the spread and flags unstable cases. See
   score_range: [1, 5]
   samples: 5
 ```
+
+Samples are only independent if every request reaches the model. A gateway
+with response caching (LiteLLM's cache, for instance) answers repeated
+identical requests from the cache, so all N samples are one reply and the
+reduction cannot outvote a bad verdict. `stability.stable` then reads `true`
+for a single draw. Turn the cache off for judge calls, e.g.
+`AGENT_EVAL_JUDGE_EXTRA_BODY='{"cache": {"no-cache": true}}'` for LiteLLM (see
+[environment variables](../environment-variables.md)). Under `--runner harbor` the
+judges run in-container: Podman forwards the variable from the host, while on
+Kubernetes / OpenShift it must be set in the credentials Secret.
 
 ## Few-shot examples from human reviews (`examples`)
 

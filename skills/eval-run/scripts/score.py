@@ -1612,6 +1612,36 @@ def _judge_user_message(prompt, images=None):
     return parts
 
 
+
+# Extra request-body fields for every judge LLM call, from the
+# AGENT_EVAL_JUDGE_EXTRA_BODY env var (a JSON object). For gateways that need a
+# per-request switch the SDKs have no parameter for. The motivating case: a
+# LiteLLM proxy with response caching on answers identical requests from its
+# cache, so `samples: N` gets one reply N times and the median cannot outvote a
+# bad verdict. `{"cache": {"no-cache": true}}` turns LiteLLM's cache off for the
+# request. Merged under any `extra_body` the call already carries; its own
+# keys win.
+def _judge_extra_body():
+    raw = os.environ.get("AGENT_EVAL_JUDGE_EXTRA_BODY", "").strip()
+    if not raw:
+        return {}
+    try:
+        extra = json.loads(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"AGENT_EVAL_JUDGE_EXTRA_BODY is not valid JSON: {exc}") from exc
+    if not isinstance(extra, dict):
+        raise RuntimeError("AGENT_EVAL_JUDGE_EXTRA_BODY must be a JSON object")
+    return extra
+
+
+def _with_judge_extra_body(kwargs):
+    """`kwargs` for a judge `create(...)` call with `_judge_extra_body()` merged in."""
+    extra = _judge_extra_body()
+    if not extra:
+        return kwargs
+    return {**kwargs, "extra_body": {**extra, **(kwargs.get("extra_body") or {})}}
+
+
 def _call_judge_llm(prompt, model, system_prompt, images=None, max_tokens=4096):
     """Call the Anthropic API with a judge prompt. Returns raw response text.
 
@@ -1619,12 +1649,12 @@ def _call_judge_llm(prompt, model, system_prompt, images=None, max_tokens=4096):
     _call_structured_judge (forced tool output).
     """
     client = _get_anthropic_client()
-    response = client.messages.create(
+    response = client.messages.create(**_with_judge_extra_body(dict(
         model=model,
         max_tokens=max_tokens,
         system=system_prompt,
         messages=[{"role": "user", "content": _judge_user_message(prompt, images)}],
-    )
+    )))
     return response.content[0].text.strip()
 
 
@@ -1636,8 +1666,9 @@ def _anthropic_tool_request(client, *, model, tool, system_prompt, user_content,
     supported for this model`). Returns `(response, mode)` with `mode` in the
     Decision 25 vocabulary: `function` (forced) or `auto` (the caller
     strict-parses the reply)."""
-    kwargs = dict(model=model, max_tokens=max_tokens, system=system_prompt,
-                  tools=[tool], messages=[{"role": "user", "content": user_content}])
+    kwargs = _with_judge_extra_body(dict(
+        model=model, max_tokens=max_tokens, system=system_prompt,
+        tools=[tool], messages=[{"role": "user", "content": user_content}]))
     try:
         response = client.messages.create(
             tool_choice={"type": "tool", "name": tool["name"]}, **kwargs)
@@ -1673,13 +1704,13 @@ def _anthropic_verdict_request(client, *, model, tool, system_prompts, user_cont
                 continue
             try:
                 if transport == "json_schema":
-                    response = client.messages.create(
+                    response = client.messages.create(**_with_judge_extra_body(dict(
                         model=model, max_tokens=max_tokens,
                         system=system_prompts["json_schema"],
                         messages=[{"role": "user", "content": user_content}],
                         output_config={"format": {
                             "type": "json_schema",
-                            "schema": _strict_verdict_schema(tool["input_schema"])}})
+                            "schema": _strict_verdict_schema(tool["input_schema"])}})))
                     mode = None
                 else:
                     response, mode = _anthropic_tool_request(
@@ -2686,6 +2717,7 @@ def _openai_judge_request(client, cfg, *, model, messages, tool, max_tokens,
     rungs = _verdict_rungs(backend, model, policy, route)
 
     def _send(**kwargs):
+        kwargs = _with_judge_extra_body(kwargs)
         if semaphore is None:
             response = client.chat.completions.create(**kwargs)
         else:
@@ -3303,6 +3335,57 @@ def _normalize_result(result):
     return result, "", None
 
 
+def _reconcile_rationale_score(value, rationale, pattern, corrections, sample,
+                               bounds=None, conflicts=None):
+    """The judge's value, cross-checked against the score its rationale states.
+
+    `pattern` is the judge's compiled `score_from_rationale` regex (None = no
+    check; compiled with re.MULTILINE, so `^` anchors at each line). When the
+    rationale states ONE score (every match yields the same value) and the
+    numeric `value` differs, the rationale's score wins and a
+    `{sample, returned, rationale}` record is appended to `corrections`. A
+    judge whose prompt defines the score as a line of its rationale (a rubric
+    TOTAL) has given that line deliberately; a disagreeing `score` field is a
+    transcription slip, observed as `"score": 0` after a 9/10 rubric.
+
+    The rationale is model free text and can quote the artifact under judgement
+    ("the artifact claims TOTAL: 10/10"), so a rationale whose matches state
+    DIFFERENT values is no statement: the field is kept, and a
+    `{sample, returned, stated}` record goes to `conflicts` (when given)
+    instead. A match that does not parse as a finite number is ignored.
+    """
+    if (pattern is None or isinstance(value, bool)
+            or not isinstance(value, (int, float)) or not rationale):
+        return value
+    values = []
+    for m in pattern.findall(rationale):
+        try:
+            v = float(m)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(v):
+            values.append(v)
+    if not values:
+        return value
+    if len(set(values)) > 1:
+        if conflicts is not None:
+            conflicts.append({"sample": sample, "returned": value,
+                              "stated": sorted(set(values))})
+        return value
+    stated = values[0]
+    if bounds and bounds[2] and not stated.is_integer():
+        # An integer scale: a fractional stated total ("TOTAL: 8.5/10" under a
+        # decimal-capturing pattern) is not a score this judge can return, and
+        # the structured-verdict path rejects one too. Keep the field's value.
+        return value
+    if stated.is_integer() and (isinstance(value, int) or (bounds and bounds[2])):
+        stated = int(stated)
+    if stated == value:
+        return value
+    corrections.append({"sample": sample, "returned": value, "rationale": stated})
+    return stated
+
+
 def _aggregate_samples(runs, judge_type):
     """Reduce N stochastic-judge samples to one value + rationale, recording spread.
 
@@ -3722,6 +3805,9 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
     # not be failed against the [1, 5] default).
     judge_bounds = {jc.name: _numeric_bounds(jc)
                     for jc in config.judges if jc.score_range}
+    judge_score_patterns = {jc.name: re.compile(jc.score_from_rationale, re.MULTILINE)
+                            for jc in config.judges
+                            if getattr(jc, "score_from_rationale", "")}
     load_files = _judges_read_files(judges)
     # Recorded so an all-skipped judge cannot hide a wrong-type threshold: with
     # no values there is nothing else to tell a numeric judge from a boolean.
@@ -3801,6 +3887,9 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
             else:
                 n = 1
             bounds = judge_bounds.get(name)
+            score_pattern = judge_score_patterns.get(name)
+            corrections = []
+            conflicts = []
             modes = []
             transports = []
             usages = []
@@ -3838,9 +3927,11 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
             try:
                 if n > 1:
                     runs = []
-                    for _ in range(n):
+                    for i in range(n):
                         try:
                             v, rat = _run_scorer()
+                            v = _reconcile_rationale_score(
+                                v, rat, score_pattern, corrections, i, bounds, conflicts)
                             v = _enforce_bounds(v, bounds, name)
                             runs.append({"value": v, "rationale": rat})
                         except Exception as e:
@@ -3849,6 +3940,8 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
                     case_results[name] = _aggregate_samples(runs, judge_type)
                 else:
                     v, rat = _run_scorer()
+                    v = _reconcile_rationale_score(
+                        v, rat, score_pattern, corrections, 0, bounds, conflicts)
                     v = _enforce_bounds(v, bounds, name)
                     case_results[name] = {"value": v, "rationale": rat,
                                           "judge_type": judge_type}
@@ -3856,6 +3949,16 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
                 _log_judge_error(case_id, e)
                 case_results[name] = {"value": None, "error": str(e),
                                       "judge_type": judge_type}
+            if corrections and isinstance(case_results.get(name), dict):
+                case_results[name]["score_corrections"] = corrections
+                print(f"  WARNING: {case_id}: judge '{name}' score field disagreed with "
+                      f"its rationale in {len(corrections)} sample(s); used the "
+                      f"rationale's value: {corrections}", file=sys.stderr, flush=True)
+            if conflicts and isinstance(case_results.get(name), dict):
+                case_results[name]["score_rationale_conflicts"] = conflicts
+                print(f"  WARNING: {case_id}: judge '{name}' rationale stated different scores "
+                      f"in {len(conflicts)} sample(s); kept the score field (not a correction): "
+                      f"{conflicts}", file=sys.stderr, flush=True)
             if modes and isinstance(case_results.get(name), dict):
                 case_results[name]["tool_choice_mode"] = modes[-1]
             if transports and isinstance(case_results.get(name), dict):

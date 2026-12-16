@@ -48,6 +48,12 @@ _FORWARD_ENV = (
     # `openrouter:/` judges grade in-container through their dedicated client
     # (spec 014); its default key variable travels like the others.
     "OPENROUTER_API_KEY",
+    # Extra request-body fields for every judge call (score.py _judge_extra_body,
+    # e.g. a gateway's per-request cache bypass). In-container judges reach the
+    # same gateway as the host's (ANTHROPIC_BASE_URL / OPENAI_BASE_URL above), so
+    # they need the same switch, or `samples: N` is one cached reply again. It
+    # carries no secret.
+    "AGENT_EVAL_JUDGE_EXTRA_BODY",
 )
 
 _HARBOR_LOG_TARGETS = {"/logs/verifier", "/logs/agent", "/logs/artifacts"}
