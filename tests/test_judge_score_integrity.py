@@ -162,7 +162,7 @@ def test_score_cases_records_the_correction(tmp_path, capsys):
     assert "disagreed with its rationale" in capsys.readouterr().err
 
 
-def test_off_scale_rationale_value_is_still_an_error(tmp_path):
+def test_off_scale_rationale_value_is_still_an_error(tmp_path, capsys):
     config = _config(tmp_path, (
         "  - name: quality\n"
         "    score_range: [0, 10]\n"
@@ -172,6 +172,88 @@ def test_off_scale_rationale_value_is_still_an_error(tmp_path):
     entry = result["per_case"]["case-1"]["quality"]
     assert entry["value"] is None
     assert "outside its declared score_range" in entry["error"]
+    # the rejected value was never used, so no correction may be claimed
+    assert "score_corrections" not in entry
+    assert "used the rationale's value" not in capsys.readouterr().err
+
+
+def test_off_scale_correction_is_dropped_per_sample(tmp_path):
+    # n > 1 shares one corrections list: only the rejected sample's record goes
+    cfg = _config(tmp_path, """  - name: q
+    prompt: "x"
+    score_range: [0, 10]
+    score_from_rationale: 'TOTAL:\\s*(\\d+)\\s*/\\s*10'
+""")
+    case = _case(tmp_path)
+    replies = iter([(0, "TOTAL: 9/10"), (0, "TOTAL: 12/10"), (9, "TOTAL: 9/10")])
+    scorer = lambda **kw: next(replies)
+    res = sc.score_cases([("q", scorer, None, "llm", 3)], [case], cfg)
+    rec = res["per_case"][case.name]["q"]
+    assert rec["score_corrections"] == [{"sample": 0, "returned": 0, "rationale": 9}]
+
+
+@pytest.mark.parametrize("rationale", [{"notes": "x"}, 12, ["TOTAL: 9/10"]])
+def test_non_string_rationale_skips_the_cross_check(tmp_path, rationale):
+    corr = []
+    assert sc._reconcile_rationale_score(7, rationale, re.compile(TOTAL), corr, 0,
+                                         (0, 10, True)) == 7
+    assert corr == []
+    config = _config(tmp_path, (
+        "  - name: quality\n"
+        "    score_range: [0, 10]\n"
+        f"    score_from_rationale: '{TOTAL}'\n"
+        f"    check: \"return (7, {rationale!r})\"\n"))
+    result = sc.score_cases(sc.load_judges(config), [_case(tmp_path)], config)
+    entry = result["per_case"]["case-1"]["quality"]
+    assert entry["value"] == 7 and "error" not in entry
+    assert "score_corrections" not in entry
+
+
+def test_default_scale_judge_keeps_its_integer_value(tmp_path):
+    # no declared score_range: the default [1, 5] integer scale still guards
+    # against a decimal-capturing pattern turning an int into a float
+    config = _config(tmp_path, (
+        "  - name: quality\n"
+        "    score_from_rationale: 'TOTAL:\\s*([\\d.]+)/5'\n"
+        "    check: \"return (4, 'TOTAL: 4.5/5')\"\n"))
+    result = sc.score_cases(sc.load_judges(config), [_case(tmp_path)], config)
+    entry = result["per_case"]["case-1"]["quality"]
+    assert entry["value"] == 4 and isinstance(entry["value"], int)
+    assert "score_corrections" not in entry and "error" not in entry
+
+
+def test_default_scale_is_not_enforced(tmp_path):
+    # the default scale informs the integer guard only; a raw count above 5
+    # from an undeclared judge is still accepted
+    config = _config(tmp_path, (
+        "  - name: quality\n"
+        "    score_from_rationale: 'TOTAL:\\s*(\\d+)'\n"
+        "    check: \"return (0, 'TOTAL: 12')\"\n"))
+    result = sc.score_cases(sc.load_judges(config), [_case(tmp_path)], config)
+    entry = result["per_case"]["case-1"]["quality"]
+    assert entry["value"] == 12 and "error" not in entry
+    assert entry["score_corrections"] == [{"sample": 0, "returned": 0, "rationale": 12}]
+
+
+@pytest.mark.parametrize("reply,needle", [
+    ((0, "TOTAL: 9/10"), "disagreed with its rationale"),
+    ((3, "TOTAL: 3/10 vs TOTAL: 10/10"), "rationale stated different scores"),
+])
+def test_warnings_escape_case_id_and_judge_name(tmp_path, capsys, reply, needle):
+    cfg = _config(tmp_path, """  - name: q
+    prompt: "x"
+    score_range: [0, 10]
+    score_from_rationale: 'TOTAL:\\s*(\\d+)\\s*/\\s*10'
+""")
+    name = "q\n::error::forged"
+    cfg.judges[0].name = name
+    case = tmp_path / "cases" / "::warning::case\nX"
+    case.mkdir(parents=True)
+    sc.score_cases([(name, lambda **kw: reply, None, "llm", 1)], [case], cfg)
+    lines = capsys.readouterr().err.splitlines()
+    line = next(ln for ln in lines if needle in ln)
+    assert "\\:\\:warning::case\\nX" in line and "q\\n::error::forged" in line
+    assert not any(ln.lstrip().startswith("::") for ln in lines)
 
 
 def test_without_the_option_the_field_is_kept(tmp_path):
