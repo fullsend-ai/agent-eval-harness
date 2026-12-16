@@ -489,6 +489,51 @@ class TestToolTraceSubagentAttribution:
         ]
 
 
+class TestSubagentFilterAfterMerge:
+    """Root-only filters in text/read extraction drop merged agent_id-only events."""
+
+    def _merged(self, tmp_path):
+        events = [
+            make_assistant("msg_001", text="root text", tools=[
+                ("Read", "tu_root", {"file_path": "root.md"}),
+                ("Agent", "tu_agent", {"description": "do wave"})]),
+        ]
+        parsed = parse_stream_events(_to_stdout(events))
+
+        subdir = tmp_path / "subagents"
+        subdir.mkdir()
+        transcript = [
+            {"message": {"id": "msg_sub_001", "role": "assistant",
+                         "content": [
+                             {"type": "text", "text": "sub text"},
+                             {"type": "tool_use", "id": "tu_sub",
+                              "name": "Read",
+                              "input": {"file_path": "sub.md"}}]},
+             "timestamp": "2099-01-01T00:00:00.000Z"},
+        ]
+        (subdir / "agent-sub1.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in transcript))
+        merged = merge_subagent_transcripts(parsed, str(subdir))
+        # Precondition: the merged event is agent_id-only.
+        sub = [e for e in merged if e.get("agent_id")]
+        assert sub and not any(e.get("parent_tool_use_id") for e in sub)
+        return merged
+
+    def test_conversation_text_excludes_merged_subagent(self, tmp_path):
+        text = extract_conversation_text(self._merged(tmp_path))
+        assert "root text" in text
+        assert "sub text" not in text
+
+    def test_read_calls_exclude_merged_subagent_when_disabled(self, tmp_path):
+        merged = self._merged(tmp_path)
+        root_only = extract_read_calls(merged, include_subagents=False)
+        assert [r["file_path"] for r in root_only] == ["root.md"]
+
+    def test_read_calls_include_merged_subagent_by_default(self, tmp_path):
+        reads = extract_read_calls(self._merged(tmp_path))
+        assert sorted(r["file_path"] for r in reads) == ["root.md", "sub.md"]
+
+
 # ---------------------------------------------------------------------------
 # T004-T005: US1 integration tests (collect.py and load_case_record)
 # ---------------------------------------------------------------------------

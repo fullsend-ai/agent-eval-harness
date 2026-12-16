@@ -41,7 +41,10 @@ def extract_read_calls(events, include_subagents=True, include_grep=True):
         if event.get("type") != "assistant":
             continue
 
-        if not include_subagents and event.get("parent_tool_use_id"):
+        # Merged sidechain transcript events carry agent_id but no
+        # parent_tool_use_id, so check both keys.
+        if not include_subagents and (event.get("parent_tool_use_id")
+                                      or event.get("agent_id")):
             continue
 
         timestamp = event.get("timestamp")
@@ -1083,7 +1086,7 @@ CONVERSATION_THINKING_CAP = 400000
 def extract_conversation_text(events, include_thinking=False):
     """Extract root-level assistant conversation from events.
 
-    Filters out subagent events (those with parent_tool_use_id) and, for each
+    Filters out subagent events (those with parent_tool_use_id or agent_id) and, for each
     remaining assistant turn, emits its visible text.
 
     With ``include_thinking=True`` each turn's extended-thinking
@@ -1106,7 +1109,9 @@ def extract_conversation_text(events, include_thinking=False):
             continue
         if event.get("type") != "assistant":
             continue
-        if event.get("parent_tool_use_id"):
+        # Merged sidechain transcript events carry agent_id but no
+        # parent_tool_use_id, so check both keys.
+        if event.get("parent_tool_use_id") or event.get("agent_id"):
             continue
         if include_thinking:
             thinking = event.get("thinking", "")
