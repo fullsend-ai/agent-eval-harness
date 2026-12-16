@@ -3352,10 +3352,18 @@ def _reconcile_rationale_score(value, rationale, pattern, corrections, sample,
     ("the artifact claims TOTAL: 10/10"), so a rationale whose matches state
     DIFFERENT values is no statement: the field is kept, and a
     `{sample, returned, stated}` record goes to `conflicts` (when given)
-    instead. A match that does not parse as a finite number is ignored.
+    instead. A match that does not parse as a finite number is ignored, and so
+    is a rationale that is not a string (a check/module judge may return any
+    object as its second element).
+
+    `bounds` is the judge's effective scale (`_numeric_bounds`), declared or
+    default: it only decides whether the scale is integer. Range enforcement is
+    the caller's, and a caller that rejects the returned value must drop the
+    record this call appended.
     """
     if (pattern is None or isinstance(value, bool)
-            or not isinstance(value, (int, float)) or not rationale):
+            or not isinstance(value, (int, float))
+            or not isinstance(rationale, str) or not rationale):
         return value
     values = []
     for m in pattern.findall(rationale):
@@ -3805,6 +3813,9 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
     # not be failed against the [1, 5] default).
     judge_bounds = {jc.name: _numeric_bounds(jc)
                     for jc in config.judges if jc.score_range}
+    # The effective scale, default [1, 5] included: the rationale cross-check
+    # needs it to know an integer judge, never to enforce a range.
+    judge_scales = {jc.name: _numeric_bounds(jc) for jc in config.judges}
     judge_score_patterns = {jc.name: re.compile(jc.score_from_rationale, re.MULTILINE)
                             for jc in config.judges
                             if getattr(jc, "score_from_rationale", "")}
@@ -3887,6 +3898,7 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
             else:
                 n = 1
             bounds = judge_bounds.get(name)
+            scale = bounds or judge_scales.get(name)
             score_pattern = judge_score_patterns.get(name)
             corrections = []
             conflicts = []
@@ -3924,15 +3936,27 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
                         transports.append(transport)
                     staging_skips.extend(_pop_staging_skips() or [])
 
+            def _checked_value(v, rat, sample):
+                # Cross-check against the rationale, then enforce the declared
+                # range. A correction is recorded only once bounds accept the
+                # corrected value: an off-scale one makes this sample an error,
+                # and the error must not claim the rationale's value was used.
+                mark = len(corrections)
+                v = _reconcile_rationale_score(
+                    v, rat, score_pattern, corrections, sample, scale, conflicts)
+                try:
+                    return _enforce_bounds(v, bounds, name)
+                except ScoreRangeError:
+                    del corrections[mark:]
+                    raise
+
             try:
                 if n > 1:
                     runs = []
                     for i in range(n):
                         try:
                             v, rat = _run_scorer()
-                            v = _reconcile_rationale_score(
-                                v, rat, score_pattern, corrections, i, bounds, conflicts)
-                            v = _enforce_bounds(v, bounds, name)
+                            v = _checked_value(v, rat, i)
                             runs.append({"value": v, "rationale": rat})
                         except Exception as e:
                             _log_judge_error(case_id, e)
@@ -3940,9 +3964,7 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
                     case_results[name] = _aggregate_samples(runs, judge_type)
                 else:
                     v, rat = _run_scorer()
-                    v = _reconcile_rationale_score(
-                        v, rat, score_pattern, corrections, 0, bounds, conflicts)
-                    v = _enforce_bounds(v, bounds, name)
+                    v = _checked_value(v, rat, 0)
                     case_results[name] = {"value": v, "rationale": rat,
                                           "judge_type": judge_type}
             except Exception as e:
@@ -3951,12 +3973,14 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
                                       "judge_type": judge_type}
             if corrections and isinstance(case_results.get(name), dict):
                 case_results[name]["score_corrections"] = corrections
-                print(f"  WARNING: {case_id}: judge '{name}' score field disagreed with "
+                print(f"  WARNING: {escape_log_text(case_id)}: judge "
+                      f"'{escape_log_text(name)}' score field disagreed with "
                       f"its rationale in {len(corrections)} sample(s); used the "
                       f"rationale's value: {corrections}", file=sys.stderr, flush=True)
             if conflicts and isinstance(case_results.get(name), dict):
                 case_results[name]["score_rationale_conflicts"] = conflicts
-                print(f"  WARNING: {case_id}: judge '{name}' rationale stated different scores "
+                print(f"  WARNING: {escape_log_text(case_id)}: judge "
+                      f"'{escape_log_text(name)}' rationale stated different scores "
                       f"in {len(conflicts)} sample(s); kept the score field (not a correction): "
                       f"{conflicts}", file=sys.stderr, flush=True)
             if modes and isinstance(case_results.get(name), dict):
