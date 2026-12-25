@@ -1348,6 +1348,23 @@ class TestSamples:
             assert rec["stability"]["values"] == totals
             assert [r["rationale"] for r in rec["sample_rationales"]] == [prefix[:800]] * len(totals)
 
+    def test_conflicting_total_after_excerpt_keeps_original_score(self, tmp_path):
+        from score import score_cases
+        judge = _agent_judge(feedback_type="int", score_range=[0, 5])
+        judge.score_from_rationale = r"^TOTAL: (\d+)/5"
+        config = _config(judge)
+        case_dir = tmp_path / "case-001"
+        case_dir.mkdir()
+        rationale = "TOTAL: 3/5\n" * 100 + "TOTAL: 2/5"
+        with _patched_runners(_make_fake_runner({"score": 5, "rationale": rationale})):
+            results = score_cases(load_judges(config), [case_dir], config)
+        rec = results["per_case"][case_dir.name][judge.name]
+        assert rec["value"] == 5
+        assert "score_corrections" not in rec
+        assert rec["score_rationale_conflicts"] == [
+            {"sample": 0, "returned": 5, "stated": [2.0, 3.0]}
+        ]
+
     def test_load_gate_preserves_samples_no_warning(self, capsys):
         """The load gate must NOT warn/ignore samples for agent judges."""
         judge = _agent_judge(feedback_type="int", score_range=[0, 5],

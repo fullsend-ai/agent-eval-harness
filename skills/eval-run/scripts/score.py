@@ -3367,22 +3367,23 @@ def _reconcile_rationale_score(value, rationale, pattern, corrections, sample,
     if (pattern is None or isinstance(value, bool)
             or not isinstance(value, (int, float)) or not rationale):
         return value
-    values = []
-    for m in pattern.findall(rationale):
+    # A long rubric can repeat a total many times. Keep only distinct scores.
+    values = set()
+    for match in pattern.finditer(rationale):
         try:
-            v = float(m)
+            v = float(match.group(1))
         except (TypeError, ValueError):
             continue
         if math.isfinite(v):
-            values.append(v)
+            values.add(v)
     if not values:
         return value
-    if len(set(values)) > 1:
+    if len(values) > 1:
         if conflicts is not None:
             conflicts.append({"sample": sample, "returned": value,
-                              "stated": sorted(set(values))})
+                              "stated": sorted(values)})
         return value
-    stated = values[0]
+    stated = values.pop()
     if bounds and bounds[2] and not stated.is_integer():
         # An integer scale: a fractional stated total ("TOTAL: 8.5/10" under a
         # decimal-capturing pattern) is not a score this judge can return, and
