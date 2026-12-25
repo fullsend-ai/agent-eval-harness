@@ -2191,7 +2191,18 @@ class JudgeOutcome(tuple):
     def __new__(cls, value, rationale="", usage=None):
         self = super().__new__(cls, (value, rationale))
         self.usage = usage
+        self.full_rationale = rationale
         return self
+
+    @classmethod
+    def from_agent_verdict(cls, verdict, is_bool, jc, usage):
+        value, rationale = _interpret_agent_verdict(verdict, is_bool, jc)
+        # Keep the scorer's public tuple and saved records bounded. A rubric
+        # total can come at the very end, beyond the stored excerpt.
+        outcome = cls(value, rationale[:800], usage=usage)
+        if getattr(jc, "score_from_rationale", ""):
+            outcome.full_rationale = rationale
+        return outcome
 
     @property
     def value(self):
@@ -3189,8 +3200,7 @@ def _call_structured_judge_via_runner(prompt, model, feedback_type, config, jc,
             snippet = snippet.replace("\n", " ")[:200]
             raise RuntimeError(
                 f"LLM judge '{jc.name}' produced no parseable verdict: {snippet}")
-        value, rationale = _interpret_agent_verdict(verdict, is_bool, jc)
-        return JudgeOutcome(value, rationale, usage=usage)
+        return JudgeOutcome.from_agent_verdict(verdict, is_bool, jc, usage)
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
 
@@ -3897,18 +3907,20 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
             staging_skips = []
 
             def _run_scorer():
-                # One judge call → (value, rationale). The usage record comes
-                # from the returned JudgeOutcome or, when the call raised after
-                # the provider answered, from the thread-local copy — a failed
+                # One call → (value, rationale for checking, stored rationale).
+                # Usage comes from the returned JudgeOutcome or, if the call
+                # raised after the provider answered, the thread-local copy — a failed
                 # attempt still consumed tokens. The Decision 25 tool_choice
                 # mode travels the same thread-local way.
                 _reset_judge_call_meta()
                 try:
-                    v, rat, usage = _normalize_result(scorer(outputs=rec))
+                    outcome = scorer(outputs=rec)
+                    v, rat, usage = _normalize_result(outcome)
                     usage = usage or _pop_judge_usage()
                     if usage:
                         usages.append(usage)
-                    return v, rat
+                    full = outcome.full_rationale if isinstance(outcome, JudgeOutcome) else rat
+                    return v, full, rat
                 except Exception:
                     usage = _pop_judge_usage()
                     if usage:
@@ -3929,21 +3941,21 @@ def score_cases(judges, case_dirs, config, run_id=None, samples_override=None, r
                     runs = []
                     for i in range(n):
                         try:
-                            v, rat = _run_scorer()
+                            v, rat, excerpt = _run_scorer()
                             v = _reconcile_rationale_score(
                                 v, rat, score_pattern, corrections, i, bounds, conflicts)
                             v = _enforce_bounds(v, bounds, name)
-                            runs.append({"value": v, "rationale": rat})
+                            runs.append({"value": v, "rationale": excerpt})
                         except Exception as e:
                             _log_judge_error(case_id, e)
                             runs.append({"value": None, "error": str(e)})
                     case_results[name] = _aggregate_samples(runs, judge_type)
                 else:
-                    v, rat = _run_scorer()
+                    v, rat, excerpt = _run_scorer()
                     v = _reconcile_rationale_score(
                         v, rat, score_pattern, corrections, 0, bounds, conflicts)
                     v = _enforce_bounds(v, bounds, name)
-                    case_results[name] = {"value": v, "rationale": rat,
+                    case_results[name] = {"value": v, "rationale": excerpt,
                                           "judge_type": judge_type}
             except Exception as e:
                 _log_judge_error(case_id, e)
@@ -4382,7 +4394,7 @@ def _interpret_agent_verdict(obj, is_bool, jc):
     it centrally for every judge type, so an agent judge that ignores its scale
     errors exactly like an LLM judge instead of being silently clamped.
     """
-    rationale = str(obj.get("rationale", "") or "")[:800]
+    rationale = str(obj.get("rationale", "") or "")
     if is_bool:
         if "passed" in obj:
             if not isinstance(obj["passed"], bool):
@@ -5228,8 +5240,7 @@ def _load_agent_judge(jc, config, project_root=None):
                 raise RuntimeError(
                     f"Agent judge '{jc.name}' produced no parseable verdict "
                     f"(no output/score.json, none in stdout): {snippet}")
-            value, rationale = _interpret_agent_verdict(verdict, is_bool, jc)
-            return JudgeOutcome(value, rationale, usage=usage)
+            return JudgeOutcome.from_agent_verdict(verdict, is_bool, jc, usage)
         finally:
             shutil.rmtree(workspace, ignore_errors=True)
 

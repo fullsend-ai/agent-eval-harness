@@ -1321,6 +1321,33 @@ class TestRecordFilesGating:
 
 class TestSamples:
 
+    @pytest.mark.parametrize("totals", [[3], [3, 4, 3]])
+    def test_cross_check_uses_full_rationale_before_truncating(self, tmp_path, totals):
+        from score import score_cases
+        judge = _agent_judge(feedback_type="int", score_range=[0, 5],
+                             samples=len(totals))
+        judge.score_from_rationale = r"^TOTAL: (\d+)/5"
+        config = _config(judge)
+        case_dir = tmp_path / "case-001"
+        case_dir.mkdir()
+        prefix = "Detailed rubric notes.\n" * 40
+        fake = _make_fake_runner([
+            {"score": 5, "rationale": f"{prefix}TOTAL: {value}/5"}
+            for value in totals
+        ])
+        with _patched_runners(fake):
+            results = score_cases(load_judges(config), [case_dir], config)
+        rec = results["per_case"][case_dir.name][judge.name]
+        assert rec["value"] == 3
+        assert rec["score_corrections"] == [
+            {"sample": i, "returned": 5, "rationale": value}
+            for i, value in enumerate(totals)
+        ]
+        assert rec["rationale"] == prefix[:800]
+        if len(totals) > 1:
+            assert rec["stability"]["values"] == totals
+            assert [r["rationale"] for r in rec["sample_rationales"]] == [prefix[:800]] * len(totals)
+
     def test_load_gate_preserves_samples_no_warning(self, capsys):
         """The load gate must NOT warn/ignore samples for agent judges."""
         judge = _agent_judge(feedback_type="int", score_range=[0, 5],
